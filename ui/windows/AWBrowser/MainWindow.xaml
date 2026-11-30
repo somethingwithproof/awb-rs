@@ -98,7 +98,7 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <TextBox x:Name="SearchBox" Grid.Column="0"
-                             PlaceholderText="Search pages..."/>
+                             ToolTip="Search pages..."/>
                     <Button Grid.Column="1" Content="🔍" Width="30" Padding="0" Margin="5,5,5,5"/>
                 </Grid>
                 <ListBox x:Name="PageListBox"
