@@ -60,7 +60,7 @@ AWBrowser/
 ### Prerequisites
 
 - .NET 10 SDK
-- Visual Studio 2022 (optional, for IDE support)
+- Visual Studio 2026 version 18.0 or later (optional, for IDE support)
 - Rust toolchain (to build awb_ffi.dll)
 
 ### Build Steps
