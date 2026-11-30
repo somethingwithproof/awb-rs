@@ -35,7 +35,7 @@ This is a C# WPF application that provides a native Windows interface to the AWB
 
 ```
 AWBrowser/
-├── AWBrowser.csproj          # Project file (.NET 8 WPF)
+├── AWBrowser.csproj          # Project file (.NET 10 WPF)
 ├── App.xaml                  # Application entry point
 ├── App.xaml.cs
 ├── NativeMethods.cs          # P/Invoke declarations
@@ -59,7 +59,7 @@ AWBrowser/
 
 ### Prerequisites
 
-- .NET 8 SDK
+- .NET 10 SDK
 - Visual Studio 2022 (optional, for IDE support)
 - Rust toolchain (to build awb_ffi.dll)
 
