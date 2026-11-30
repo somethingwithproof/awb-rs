@@ -93,13 +93,18 @@
             <DockPanel Grid.Column="0">
                 <Label DockPanel.Dock="Top" Content="Pages" FontWeight="Bold"/>
                 <Grid DockPanel.Dock="Top" Margin="5">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBox x:Name="SearchBox" Grid.Column="0"
+                    <Label Grid.Row="0" Grid.Column="0" Content="_Search pages:" Target="{Binding ElementName=SearchBox}" Padding="0,0,0,2"/>
+                    <TextBox x:Name="SearchBox" Grid.Row="1" Grid.Column="0"
                              ToolTip="Search pages..."/>
-                    <Button Grid.Column="1" Content="🔍" Width="30" Padding="0" Margin="5,5,5,5"/>
+                    <Button Grid.Row="1" Grid.Column="1" Content="🔍" Width="30" Padding="0" Margin="5,5,5,5"/>
                 </Grid>
                 <ListBox x:Name="PageListBox"
                          SelectionChanged="PageListBox_SelectionChanged"
