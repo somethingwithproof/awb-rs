@@ -27,7 +27,7 @@ Rust Core Crates
 
 ```
 ui/windows/AWBrowser/
-├── AWBrowser.csproj              # .NET 8 WPF project
+├── AWBrowser.csproj              # .NET 10 WPF project
 ├── App.xaml                      # Application entry point
 ├── App.xaml.cs
 ├── NativeMethods.cs              # P/Invoke declarations for Rust FFI
@@ -68,7 +68,7 @@ dotnet build
 dotnet run
 ```
 
-**Prerequisites**: .NET 8 SDK, Windows OS
+**Prerequisites**: .NET 10 SDK, Windows OS
 
 ### FFI Integration
 
@@ -150,7 +150,7 @@ sourceview = { package = "sourceview5", version = "0.9" }
 | **Language** | C# | Rust |
 | **UI Framework** | WPF | GTK4/libadwaita |
 | **Integration** | P/Invoke FFI | Direct crate usage |
-| **Build System** | .NET 8 SDK | Cargo |
+| **Build System** | .NET 10 SDK | Cargo |
 | **MVVM** | Yes (CommunityToolkit.Mvvm) | No (GTK signals/properties) |
 | **Data Binding** | Two-way WPF binding | Manual signal handlers |
 | **Theme Support** | Windows themes | libadwaita adaptive |
