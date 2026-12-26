@@ -33,7 +33,7 @@ awb-rs/
 - **Page lists**: From a category, links to a page, a search, a file or a user's contributions
 - **Transformation engine**: Rules and general fixes, in the `awb_engine` library
 - **Bot runner**: Edit limits, dry-run and checkpoint files
-- **Credentials**: Passwords and secrets from `login` and `o-auth` go to the OS keyring
+- **Credentials**: Passwords and secrets from `login` and `o-auth setup` go to the OS keyring
 - **Internationalization**: 48 display languages via `--lang`, `AWB_LANG`, or POSIX locale (`LC_ALL`/`LC_MESSAGES`/`LANG`), including right-to-left Arabic, Persian, Hebrew, and Urdu
 
 ## Supported Languages
@@ -174,7 +174,7 @@ The `awb-rs` command does not use it yet.
 
 ## Security Model
 
-- **Credential storage**: `login` and `o-auth` use the OS keyring
+- **Credential storage**: `login` and `o-auth setup` use the OS keyring
 - **API rate limiting**: Page reads and edits that are rate limited wait for the Retry-After time and are retried; `list` is not. A maxlag response is reported as an error, not retried
 - **OAuth support**: OAuth 1.0a setup command; OAuth 2.0 authorization is incomplete
 
