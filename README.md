@@ -30,10 +30,10 @@ awb-rs/
 ## Features
 
 - **Async client**: MediaWiki API access on the Tokio runtime, with Retry-After and maxlag handling
-- **Page lists**: From a category, links to a page, a search, a file, a watchlist or a user's contributions
+- **Page lists**: From a category, links to a page, a search, a file or a user's contributions
 - **Transformation engine**: Rules and general fixes, in the `awb_engine` library
 - **Bot runner**: Edit limits, dry-run and checkpoint files
-- **Credentials**: Passwords and secrets from `login` and `oauth` go to the OS keyring
+- **Credentials**: Passwords and secrets from `login` and `o-auth` go to the OS keyring
 - **Internationalization**: 48 display languages via `--lang`, `AWB_LANG`, or POSIX locale (`LC_ALL`/`LC_MESSAGES`/`LANG`), including right-to-left Arabic, Persian, Hebrew, and Urdu
 
 ## Supported Languages
@@ -124,14 +124,18 @@ cargo fmt --all
 
 ## Usage
 
-The command line is incomplete. `list`, `login` and the `oauth` commands do
-real work. The editing commands do not yet:
+The command line is incomplete. `list`, `login` and `o-auth setup` do
+real work. The following do not work yet:
 
 - `run` and `bot` look for the password in an in-memory store, not in the
   keyring that `login` writes to, so they stop before editing.
 - Past that step, `run` and `bot` use fixed placeholder titles (`Test Page 1`,
   `Test Page 2`, ...) and do not load rules from a file.
 - `export-log` writes an export with no events.
+- `list --source watchlist` queries the watchlist without signing in, so it
+  fails.
+- `o-auth authorize` builds authorization and token URLs that are not
+  MediaWiki's OAuth 2.0 endpoints.
 
 ### Authentication
 
@@ -143,10 +147,6 @@ awb-rs login --wiki https://en.wikipedia.org/w/api.php --username MyBot
 # OAuth 1.0a
 awb-rs o-auth setup --wiki https://en.wikipedia.org/w/api.php \
   --consumer-key YOUR_KEY --access-token YOUR_TOKEN
-
-# OAuth 2.0
-awb-rs o-auth authorize --wiki https://en.wikipedia.org/w/api.php \
-  --client-id YOUR_CLIENT_ID
 ```
 
 ### Listing pages
@@ -162,8 +162,8 @@ awb-rs list --wiki https://en.wikipedia.org/w/api.php \
   --source file --query pages.txt
 ```
 
-`--source` is one of `category`, `what-links-here`, `search`, `file`,
-`watchlist` or `user-contribs`. `--limit` defaults to 100.
+`--source` is one of `category`, `what-links-here`, `search`, `file` or
+`user-contribs`; `watchlist` is also accepted but fails (see above). `--limit` defaults to 100.
 
 Run `awb-rs <command> --help` for every option.
 
@@ -174,9 +174,9 @@ The `awb-rs` command does not use it yet.
 
 ## Security Model
 
-- **Credential storage**: `login` and `oauth` use the OS keyring
+- **Credential storage**: `login` and `o-auth` use the OS keyring
 - **API rate limiting**: Retry-After headers and maxlag responses are honored
-- **OAuth support**: OAuth 1.0a and 2.0 setup commands
+- **OAuth support**: OAuth 1.0a setup command; OAuth 2.0 authorization is incomplete
 
 ## License
 
