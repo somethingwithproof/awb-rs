@@ -10,45 +10,31 @@ A modern, high-performance AutoWikiBrowser (AWB) rewrite in Rust, providing auto
 
 ## Architecture
 
-```
+```text
 awb-rs/
-├── awb-core/           # Core business logic and abstractions
-├── awb-api/            # MediaWiki API client implementation
-├── awb-cli/            # Command-line interface
-├── awb-rules/          # Rule engine for edit automation
-├── awb-lua-plugin/     # Lua plugin runtime
-├── awb-wasm-plugin/    # WebAssembly plugin runtime
-├── awb-security/       # Security and sandboxing
-├── awb-db/             # Persistent state management
-├── awb-ui/             # Terminal UI components
-├── awb-fixtures/       # Test fixtures and mock data
-└── awb-integration/    # Integration test suite
-```
-
-**Data Flow:**
-```
-CLI → Core → API → MediaWiki
-       ↓
-    Rules Engine → Plugins (Lua/WASM)
-       ↓
-    Security Layer → Sandboxed Execution
-       ↓
-    Database → State Persistence
+├── crates/
+│   ├── awb_domain/     # Core types, rules, profiles and translations
+│   ├── awb_mw_api/     # MediaWiki API client
+│   ├── awb_engine/     # Text transformation and general fixes
+│   ├── awb_bot/        # Unattended bot runner and checkpoints
+│   ├── awb_cli/        # The awb-rs command
+│   ├── awb_storage/    # Profile and configuration storage
+│   ├── awb_security/   # Credential storage and redaction
+│   ├── awb_telemetry/  # Logging and event export
+│   ├── awb_plugins/    # Lua and WebAssembly plugin library
+│   └── awb_ffi/        # C interface for native front ends
+├── ui/                 # GTK4 (Linux), SwiftUI (macOS) and WPF (Windows) front ends
+└── tests/              # End-to-end tests
 ```
 
 ## Features
 
-- **Modern Architecture**: Async/await with Tokio runtime for high performance
-- **Multi-Wiki Support**: Work with any MediaWiki-powered wiki
-- **Rule-Based Editing**: Declarative TOML-based rule definitions
-- **Plugin System**: Extensible via Lua scripts and WebAssembly modules
-- **Security Hardened**: Sandboxed plugin execution with resource limits
-- **Batch Operations**: Efficient bulk page processing
-- **Interactive TUI**: Rich terminal interface for monitoring and control
-- **Dry-Run Mode**: Preview changes before applying them
-- **State Management**: Resume interrupted sessions
-- **Rate Limiting**: Respects wiki API limits and best practices
-- **Internationalization**: 48 display languages via `--lang`, `AWB_LANG`, or POSIX locale (`LC_ALL`/`LC_MESSAGES`/`LANG`), including RTL layout support for Arabic, Persian, Hebrew, and Urdu
+- **Async client**: MediaWiki API access on the Tokio runtime, with Retry-After and maxlag handling
+- **Page lists**: From a category, links to a page, a search, a file, a watchlist or a user's contributions
+- **Transformation engine**: Rules and general fixes, in the `awb_engine` library
+- **Bot runner**: Edit limits, dry-run and checkpoint files
+- **Credentials**: Passwords and secrets from `login` and `oauth` go to the OS keyring
+- **Internationalization**: 48 display languages via `--lang`, `AWB_LANG`, or POSIX locale (`LC_ALL`/`LC_MESSAGES`/`LANG`), including right-to-left Arabic, Persian, Hebrew, and Urdu
 
 ## Supported Languages
 
@@ -136,147 +122,61 @@ cargo fmt --all -- --check
 cargo fmt --all
 ```
 
-## Usage Examples
+## Usage
+
+The command line is incomplete. `list`, `login` and the `oauth` commands do
+real work. The editing commands do not yet:
+
+- `run` and `bot` look for the password in an in-memory store, not in the
+  keyring that `login` writes to, so they stop before editing.
+- Past that step, `run` and `bot` use fixed placeholder titles (`Test Page 1`,
+  `Test Page 2`, ...) and do not load rules from a file.
+- `export-log` writes an export with no events.
 
 ### Authentication
 
-```bash
-# Login to a wiki (stores credentials securely)
-awb-rs login \
-  --wiki https://en.wikipedia.org/w/api.php \
-  --username MyBot \
-  --password-stdin
-
-# Login with OAuth
-awb-rs login \
-  --wiki https://en.wikipedia.org/w/api.php \
-  --oauth-consumer-key YOUR_KEY \
-  --oauth-consumer-secret YOUR_SECRET
-```
-
-### Listing Pages
+The password and secrets are asked for interactively.
 
 ```bash
-# List pages from a category
-awb-rs list \
-  --source category \
-  --query "Category:Stubs" \
-  --wiki https://en.wikipedia.org/w/api.php
+awb-rs login --wiki https://en.wikipedia.org/w/api.php --username MyBot
 
-# List pages from a search
-awb-rs list \
-  --source search \
-  --query "hastemplate:cleanup" \
-  --wiki https://en.wikipedia.org/w/api.php
+# OAuth 1.0a
+awb-rs o-auth setup --wiki https://en.wikipedia.org/w/api.php \
+  --consumer-key YOUR_KEY --access-token YOUR_TOKEN
 
-# List pages from a file
-awb-rs list \
-  --source file \
-  --query pages.txt \
-  --wiki https://en.wikipedia.org/w/api.php
+# OAuth 2.0
+awb-rs o-auth authorize --wiki https://en.wikipedia.org/w/api.php \
+  --client-id YOUR_CLIENT_ID
 ```
 
-### Running Edit Rules
+### Listing pages
 
 ```bash
-# Run rules with a profile (dry-run mode)
-awb-rs run \
-  --wiki https://en.wikipedia.org/w/api.php \
-  --profile my-rules.toml \
-  --dry-run
+awb-rs list --wiki https://en.wikipedia.org/w/api.php \
+  --source category --query "Category:Stubs"
 
-# Apply rules to real pages
-awb-rs run \
-  --wiki https://en.wikipedia.org/w/api.php \
-  --profile my-rules.toml \
-  --source category \
-  --query "Category:Articles needing cleanup"
+awb-rs list --wiki https://en.wikipedia.org/w/api.php \
+  --source search --query "hastemplate:cleanup"
+
+awb-rs list --wiki https://en.wikipedia.org/w/api.php \
+  --source file --query pages.txt
 ```
 
-### Automated Bot Mode
+`--source` is one of `category`, `what-links-here`, `search`, `file`,
+`watchlist` or `user-contribs`. `--limit` defaults to 100.
 
-```bash
-# Run in unattended bot mode with limits
-awb-rs bot \
-  --wiki https://en.wikipedia.org/w/api.php \
-  --profile my-rules.toml \
-  --max-edits 100 \
-  --rate-limit 6 \
-  --dry-run
+Run `awb-rs <command> --help` for every option.
 
-# Resume from previous session
-awb-rs bot \
-  --wiki https://en.wikipedia.org/w/api.php \
-  --profile my-rules.toml \
-  --resume session-12345.db
-```
+## Plugins
 
-### Example Rule Profile
-
-Create a `my-rules.toml` file:
-
-```toml
-[profile]
-name = "Cleanup Bot"
-description = "Fix common formatting issues"
-edit_summary = "Automated cleanup (Bot)"
-
-[[rules]]
-name = "Fix double spaces"
-pattern = "  +"
-replacement = " "
-regex = true
-
-[[rules]]
-name = "Fix external links"
-pattern = "http://en.wikipedia.org"
-replacement = "https://en.wikipedia.org"
-
-[[rules]]
-name = "Add missing categories"
-plugin = "add_categories.lua"
-```
-
-## Plugin System
-
-awb-rs supports two plugin types:
-
-### Lua Plugins
-
-```lua
--- add_categories.lua
-function transform(page)
-  if not page.content:match("%[%[Category:") then
-    page.content = page.content .. "\n[[Category:Uncategorized]]"
-  end
-  return page
-end
-```
-
-### WebAssembly Plugins
-
-```rust
-// Compile to WASM with: cargo build --target wasm32-wasip1
-#[no_mangle]
-pub extern "C" fn transform(content: &str) -> String {
-    content.replace("foo", "bar")
-}
-```
-
-**Plugin Features:**
-- Sandboxed execution with resource limits (memory, CPU time)
-- Access to safe subset of APIs (no filesystem, network)
-- Version compatibility checking
-- Hot-reload support in development mode
+`crates/awb_plugins` loads Lua and WebAssembly plugins with resource limits.
+The `awb-rs` command does not use it yet.
 
 ## Security Model
 
-- **Credential Storage**: Uses OS keyring for secure password storage
-- **Plugin Sandboxing**: Lua and WASM run in isolated environments
-- **Resource Limits**: CPU time, memory, and instruction count limits per plugin
-- **API Rate Limiting**: Respects Retry-After headers and configurable delays
-- **Edit Validation**: Preview changes before applying, audit logs
-- **OAuth Support**: Preferred authentication method for bots
+- **Credential storage**: `login` and `oauth` use the OS keyring
+- **API rate limiting**: Retry-After headers and maxlag responses are honored
+- **OAuth support**: OAuth 1.0a and 2.0 setup commands
 
 ## License
 
@@ -296,16 +196,13 @@ Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for gui
 This is an active rewrite of AutoWikiBrowser in Rust. Current status:
 
 - [x] Core API client
-- [x] Rule engine
-- [x] CLI interface
-- [x] Plugin system (Lua/WASM)
-- [x] Security sandboxing
-- [ ] Terminal UI (in progress)
-- [ ] GUI (planned)
+- [x] Rule engine (library)
+- [ ] CLI editing commands (`run`, `bot` and `export-log` are placeholders)
+- [ ] Plugins in the CLI
+- [ ] Graphical front ends (code under `ui/`, not released)
 - [ ] Advanced diff visualization (planned)
 
 ## Links
 
-- [Documentation](https://docs.rs/awb-rs)
 - [Issue Tracker](https://github.com/somethingwithproof/awb-rs/issues)
 - [Original AWB](https://en.wikipedia.org/wiki/Wikipedia:AutoWikiBrowser)
