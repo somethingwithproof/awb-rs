@@ -211,7 +211,7 @@ The `awb-rs` command does not use it yet.
 ## Security Model
 
 - **Credential storage**: `login` and `o-auth setup` use the OS keyring
-- **API rate limiting**: Page reads and edits that hit a rate limit or a maxlag error wait at least the Retry-After time and are retried up to `max_retries` times. `list` does not retry
+- **API rate limiting**: Page reads and edits that hit a rate limit or a maxlag error wait at least the Retry-After time and are retried up to `max_retries` times. If the server asks for more than 300 seconds, the command reports an error instead of waiting. `list` does not retry
 - **OAuth support**: Setup (1.0a) and authorization (2.0) commands; editing commands do not use OAuth yet
 
 ## License

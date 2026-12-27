@@ -630,3 +630,77 @@ async fn test_oauth2_token_requests_send_a_user_agent() {
         .await
         .expect("token refresh");
 }
+
+/// Send `template` for every request and return the error from one search,
+/// which must give up without sleeping or asking again.
+async fn search_error_without_retry(template: ResponseTemplate) -> MwApiError {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(template)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = create_test_client(&server.uri());
+    tokio::time::timeout(Duration::from_secs(1), client.search_pages("query", 10))
+        .await
+        .expect("must not sleep on an excessive delay")
+        .expect_err("must not succeed")
+}
+
+#[tokio::test]
+async fn test_excessive_maxlag_retry_after_is_an_error() {
+    // 301 is just over the limit, then u64::MAX, one past it, and a date.
+    for value in [
+        "301",
+        "18446744073709551615",
+        "18446744073709551616",
+        "Fri, 31 Dec 9999 23:59:59 GMT",
+    ] {
+        let err = search_error_without_retry(maxlag_response(value)).await;
+        assert!(err.to_string().contains("not retrying"), "{value}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn test_excessive_rate_limit_retry_after_is_an_error() {
+    for value in ["301", "18446744073709551615"] {
+        let template = ResponseTemplate::new(429).insert_header("Retry-After", value);
+        let err = search_error_without_retry(template).await;
+        assert!(err.to_string().contains("not retrying"), "{value}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn test_malformed_retry_after_uses_the_default() {
+    let server = MockServer::start().await;
+    for (verb, template) in [
+        ("GET", maxlag_response("-5")),
+        (
+            "POST",
+            ResponseTemplate::new(429).insert_header("Retry-After", "soon"),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+    }
+    let policy = ThrottlePolicy {
+        max_retries: 0,
+        ..ThrottlePolicy::default()
+    };
+    let api_url = url::Url::parse(&server.uri()).expect("Invalid mock URL");
+    let client = ReqwestMwClient::new(api_url, policy).expect("Failed to create test client");
+
+    let err = client.search_pages("query", 10).await.unwrap_err();
+    assert!(
+        matches!(err, MwApiError::MaxLag { retry_after: 5 }),
+        "{err}"
+    );
+    let title = Title::new(Namespace(0), "Test Page");
+    let err = client.parse_wikitext("text", &title).await.unwrap_err();
+    assert!(
+        matches!(err, MwApiError::RateLimited { retry_after: 30 }),
+        "{err}"
+    );
+}

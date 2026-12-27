@@ -19,6 +19,9 @@ pub enum MwApiError {
     #[error("Rate limited (429): retry after {retry_after}s")]
     RateLimited { retry_after: u64 },
 
+    #[error("{cause}; the server asked for more than the {limit}s limit, not retrying")]
+    RetryAfterTooLong { cause: Box<MwApiError>, limit: u64 },
+
     #[error("Service unavailable (503)")]
     ServiceUnavailable,
 

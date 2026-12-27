@@ -41,6 +41,18 @@ enum AuthState {
     OAuth2 { session: OAuthSession },
 }
 
+/// `Retry-After` as delay-seconds or an HTTP date (RFC 9110), in seconds from
+/// `now`. `None` if the value is neither.
+fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // Only overflow can fail, and that must not look like a missing header.
+        return Some(value.parse().unwrap_or(u64::MAX));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let millis = date.signed_duration_since(now).num_milliseconds();
+    Some(u64::try_from(millis).map_or(0, |ms| ms.div_ceil(1000)))
+}
+
 /// Turn rate limiting and database lag into errors. This has to happen inside
 /// the retried operation, or `RetryPolicy` never sees them.
 async fn read_api_response(resp: reqwest::Response) -> Result<serde_json::Value, MwApiError> {
@@ -48,7 +60,7 @@ async fn read_api_response(resp: reqwest::Response) -> Result<serde_json::Value,
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
+        .and_then(|s| parse_retry_after(s, chrono::Utc::now()));
     if resp.status() == 429 {
         return Err(MwApiError::RateLimited {
             retry_after: retry_after.unwrap_or(30),
@@ -654,6 +666,27 @@ mod tests {
     use super::*;
     use awb_domain::profile::ThrottlePolicy;
     use std::time::Duration;
+
+    #[test]
+    fn test_parse_retry_after() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        for (value, expected) in [
+            ("0", Some(0)),
+            ("300", Some(300)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("99999999999999999999999999", Some(u64::MAX)),
+            ("Thu, 01 Jan 2026 00:05:00 GMT", Some(300)),
+            ("Wed, 31 Dec 2025 23:00:00 GMT", Some(0)),
+            ("", None),
+            ("-5", None),
+            ("1.5", None),
+            ("soon", None),
+        ] {
+            assert_eq!(parse_retry_after(value, now), expected, "{value:?}");
+        }
+    }
 
     #[test]
     fn test_reqwest_mw_client_new_returns_ok() {
