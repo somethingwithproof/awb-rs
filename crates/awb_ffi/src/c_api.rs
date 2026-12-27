@@ -309,3 +309,106 @@ pub unsafe extern "C" fn awb_free_string_vec(ptr: *mut Vec<String>) {
         let _ = Box::from_raw(ptr);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FfiError, TOKIO_RUNTIME};
+    use serde_json::json;
+    use std::ffi::CString;
+    use wiremock::matchers::{body_string_contains, method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn c(text: &str) -> CString {
+        CString::new(text).unwrap()
+    }
+
+    /// Starts a wiki that answers edits with `edit`, and signs in to it.
+    fn sign_in(edit: serde_json::Value) -> (MockServer, SessionHandle) {
+        let reply = |body| ResponseTemplate::new(200).set_body_json(body);
+        let wiki = TOKIO_RUNTIME.block_on(async {
+            let wiki = MockServer::start().await;
+            Mock::given(query_param("type", "login"))
+                .respond_with(reply(json!({"query": {"tokens": {"logintoken": "a+"}}})))
+                .mount(&wiki)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(reply(json!({"query": {"tokens": {"csrftoken": "b+"}}})))
+                .with_priority(6)
+                .mount(&wiki)
+                .await;
+            Mock::given(body_string_contains("action=login"))
+                .respond_with(reply(json!({"login": {"result": "Success"}})))
+                .mount(&wiki)
+                .await;
+            Mock::given(body_string_contains("action=edit"))
+                .respond_with(reply(edit))
+                .mount(&wiki)
+                .await;
+            wiki
+        });
+        let (url, user) = (c(&wiki.uri()), c("Example bot"));
+        let handle = unsafe {
+            let handle = create_session(url.as_ptr(), user.as_ptr(), user.as_ptr());
+            assert!(!handle.is_null());
+            *Box::from_raw(handle)
+        };
+        assert_eq!(login(handle), 0);
+        (wiki, handle)
+    }
+
+    fn save(handle: SessionHandle, base_timestamp: *const c_char) -> i32 {
+        let (title, content, summary) = (c("Page"), c("new text"), c("summary"));
+        unsafe {
+            save_page(
+                handle,
+                title.as_ptr(),
+                content.as_ptr(),
+                summary.as_ptr(),
+                5,
+                base_timestamp,
+            )
+        }
+    }
+
+    #[test]
+    fn test_save_page_sends_the_revision_that_was_opened() {
+        let (wiki, handle) = sign_in(json!({"edit": {"result": "Success", "newrevid": 9}}));
+
+        assert_eq!(save(handle, c("2026-01-02T03:04:05+00:00").as_ptr()), 0);
+
+        let requests = TOKIO_RUNTIME
+            .block_on(wiki.received_requests())
+            .expect("requests are recorded");
+        // The page must not be read again: its latest revision hides a conflict.
+        assert!(requests
+            .iter()
+            .all(|r| !r.url.query().unwrap_or_default().contains("titles=")));
+        let edit = String::from_utf8(requests.last().unwrap().body.clone()).unwrap();
+        assert!(edit.contains("baserevid=5"), "{edit}");
+        assert!(
+            edit.contains("basetimestamp=2026-01-02T03%3A04%3A05Z"),
+            "{edit}"
+        );
+    }
+
+    #[test]
+    fn test_save_page_reports_a_conflict() {
+        let (_wiki, handle) = sign_in(json!({"error": {"code": "editconflict", "info": "x"}}));
+
+        let error = ffi_save_page(
+            handle,
+            "Page".to_string(),
+            "new text".to_string(),
+            "summary".to_string(),
+            5,
+            "2026-01-02T03:04:05+00:00".to_string(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(&error, FfiError::NetworkError(m) if m.contains("Somebody else")));
+        assert_eq!(save(handle, c("not a date").as_ptr()), -1);
+        assert_eq!(save(handle, c"\xff".as_ptr()), -1);
+        assert_eq!(save(handle, std::ptr::null()), -1);
+    }
+}

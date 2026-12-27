@@ -36,5 +36,8 @@ chrono = { workspace = true }
 secrecy = { workspace = true }
 url = { workspace = true }
 
+[dev-dependencies]
+wiremock = { workspace = true }
+
 [build-dependencies]
 uniffi = { workspace = true, features = ["build"] }
