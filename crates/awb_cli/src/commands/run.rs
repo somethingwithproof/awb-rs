@@ -14,6 +14,7 @@ use chrono::Utc;
 use console::style;
 use dialoguer::Select;
 use indicatif::{ProgressBar, ProgressStyle};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -107,19 +108,21 @@ async fn run_workflow<C: MediaWikiClient>(
     let mut messages_checked: Option<Instant> = None;
     let mut unconfirmed_count = 0;
     let mut refusals_in_a_row = 0;
+    let mut seen = HashSet::new();
 
     for title in titles {
         if unattended && saved_count + unconfirmed_count >= args.max_edits {
-            pb.println(format!(
-                "Stopping: maximum edits reached ({})",
-                args.max_edits
-            ));
+            print_above(
+                &pb,
+                format!("Stopping: maximum edits reached ({})", args.max_edits),
+            );
             break;
         }
         if unattended && refusals_in_a_row >= MAX_REFUSALS {
-            pb.println(format!(
-                "Stopping: the wiki refused {MAX_REFUSALS} edits in a row"
-            ));
+            print_above(
+                &pb,
+                format!("Stopping: the wiki refused {MAX_REFUSALS} edits in a row"),
+            );
             break;
         }
         // People report problems on the talk page of the account.
@@ -128,7 +131,7 @@ async fn run_workflow<C: MediaWikiClient>(
             && messages_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
         {
             if client.has_new_messages().await? {
-                pb.println("Stopping: the account has new talk page messages");
+                print_above(&pb, "Stopping: the account has new talk page messages");
                 break;
             }
             messages_checked = Some(Instant::now());
@@ -142,17 +145,20 @@ async fn run_workflow<C: MediaWikiClient>(
             // Going on to the next page would ask again sooner than allowed.
             Err(e) if e.is_server_delay() => return Err(e.into()),
             Err(e) => {
-                pb.println(format!(
-                    "  {} {}",
-                    style("✗").red(),
-                    fmt2(
-                        cat.msg_failed_fetch_page,
-                        "page",
-                        &title.display,
-                        "error",
-                        &e.to_string()
-                    )
-                ));
+                print_above(
+                    &pb,
+                    format!(
+                        "  {} {}",
+                        style("✗").red(),
+                        fmt2(
+                            cat.msg_failed_fetch_page,
+                            "page",
+                            &title.display,
+                            "error",
+                            &e.to_string()
+                        )
+                    ),
+                );
                 skipped_count += 1;
                 pb.inc(1);
                 continue;
@@ -163,6 +169,10 @@ async fn run_workflow<C: MediaWikiClient>(
             _ if page.title.namespace != Namespace::MAIN => Some("not an article".to_string()),
             BotPolicyResult::Denied { reason } => Some(reason),
             _ if page.wikitext.is_empty() => Some("the page has no text".to_string()),
+            // A rule could change its target.
+            _ if page.is_redirect => Some("the page is a redirect".to_string()),
+            // The list can name one page in several ways.
+            _ if !seen.insert(page.title.display.clone()) => Some("listed twice".to_string()),
             BotPolicyResult::Allowed => None,
         };
         if let Some(reason) = excluded {
@@ -187,11 +197,14 @@ async fn run_workflow<C: MediaWikiClient>(
         }
 
         if plan.new_wikitext == page.wikitext {
-            pb.println(format!(
-                "  {} {}",
-                style("→").dim(),
-                fmt1(cat.msg_no_changes, "page", &title.display)
-            ));
+            print_above(
+                &pb,
+                format!(
+                    "  {} {}",
+                    style("→").dim(),
+                    fmt1(cat.msg_no_changes, "page", &title.display)
+                ),
+            );
             skipped_count += 1;
             pb.inc(1);
             continue;
@@ -200,21 +213,24 @@ async fn run_workflow<C: MediaWikiClient>(
         let unified_diff = to_unified(&plan.diff_ops, 3);
 
         // Show diff
-        pb.println(format!(
-            "\n{}",
-            style(fmt1(cat.msg_diff_for, "page", &title.display)).bold()
-        ));
-        pb.println(style("─".repeat(60)).dim().to_string());
-        for line in unified_diff.lines() {
+        print_above(
+            &pb,
+            format!(
+                "\n{}",
+                style(fmt1(cat.msg_diff_for, "page", &title.display)).bold()
+            ),
+        );
+        print_above(&pb, style("─".repeat(60)).dim().to_string());
+        for line in unified_diff.lines().map(visible) {
             if line.starts_with('+') {
-                pb.println(style(line).green().to_string());
+                print_above(&pb, style(line).green().to_string());
             } else if line.starts_with('-') {
-                pb.println(style(line).red().to_string());
+                print_above(&pb, style(line).red().to_string());
             } else {
-                pb.println(line);
+                print_above(&pb, line);
             }
         }
-        pb.println(style("─".repeat(60)).dim().to_string());
+        print_above(&pb, style("─".repeat(60)).dim().to_string());
 
         let unwanted = plan.warnings.iter().find_map(|warning| match warning {
             Warning::LargeChange { added, removed, .. } if !args.allow_large_changes => Some(
@@ -237,18 +253,16 @@ async fn run_workflow<C: MediaWikiClient>(
 
         // Decide action
         let should_save = if args.dry_run {
-            pb.println(format!(
-                "  {} {}\n",
-                style("ℹ").cyan(),
-                cat.msg_dry_run_skip
-            ));
+            print_above(
+                &pb,
+                format!("  {} {}\n", style("ℹ").cyan(), cat.msg_dry_run_skip),
+            );
             false
         } else if args.batch {
-            pb.println(format!(
-                "  {} {}\n",
-                style("✓").green(),
-                cat.msg_batch_autosave
-            ));
+            print_above(
+                &pb,
+                format!("  {} {}\n", style("✓").green(), cat.msg_batch_autosave),
+            );
             true
         } else {
             // Interactive mode
@@ -265,15 +279,18 @@ async fn run_workflow<C: MediaWikiClient>(
                 1 => false, // Skip
                 2 => {
                     // Stop
-                    pb.println(format!("\n{}", style(cat.msg_stopped_by_user).yellow()));
+                    print_above(
+                        &pb,
+                        format!("\n{}", style(cat.msg_stopped_by_user).yellow()),
+                    );
                     break;
                 }
                 _ => false,
             }
         };
 
-        // The wiki reports no conflict with edits of the same account, and the answer
-        // may have taken a while.
+        // The answer may have taken a while. The wiki would merge changes to other parts
+        // of the page, but then the saved text is not the one that was shown.
         if should_save && !args.batch && !is_current(client, title, &page).await? {
             print_skipped(&pb, title, "the page has changed in the meantime", cat);
             skipped_count += 1;
@@ -289,24 +306,26 @@ async fn run_workflow<C: MediaWikiClient>(
                 minor: true,
                 bot: true,
                 base_revision: page.revision,
-                base_timestamp: edit_timestamp(page.timestamp),
                 start_timestamp: edit_timestamp(Utc::now()),
                 section: None,
             };
 
             match client.edit_page(&edit_request).await {
                 Ok(response) => {
-                    pb.println(format!(
-                        "  {} {}",
-                        style("✓").green().bold(),
-                        fmt2(
-                            cat.msg_saved_page,
-                            "page",
-                            &title.display,
-                            "rev",
-                            &response.new_revid.unwrap_or(0).to_string()
-                        )
-                    ));
+                    print_above(
+                        &pb,
+                        format!(
+                            "  {} {}",
+                            style("✓").green().bold(),
+                            fmt2(
+                                cat.msg_saved_page,
+                                "page",
+                                &title.display,
+                                "rev",
+                                &response.new_revid.unwrap_or(0).to_string()
+                            )
+                        ),
+                    );
                     saved_count += 1;
                     refusals_in_a_row = 0;
                 }
@@ -317,26 +336,32 @@ async fn run_workflow<C: MediaWikiClient>(
                     } else if !e.is_page_failure() {
                         refusals_in_a_row += 1;
                     }
-                    pb.println(format!(
-                        "  {} {}",
-                        style("✗").red(),
-                        fmt2(
-                            cat.msg_failed_save_page,
-                            "page",
-                            &title.display,
-                            "error",
-                            &e.to_string()
-                        )
-                    ));
+                    print_above(
+                        &pb,
+                        format!(
+                            "  {} {}",
+                            style("✗").red(),
+                            fmt2(
+                                cat.msg_failed_save_page,
+                                "page",
+                                &title.display,
+                                "error",
+                                &e.to_string()
+                            )
+                        ),
+                    );
                     skipped_count += 1;
                 }
             }
         } else {
-            pb.println(format!(
-                "  {} {}\n",
-                style("→").yellow(),
-                fmt1(cat.msg_skipped_page, "page", &title.display)
-            ));
+            print_above(
+                &pb,
+                format!(
+                    "  {} {}\n",
+                    style("→").yellow(),
+                    fmt1(cat.msg_skipped_page, "page", &title.display)
+                ),
+            );
             skipped_count += 1;
         }
 
@@ -371,12 +396,46 @@ async fn is_current<C: MediaWikiClient>(
     }
 }
 
+/// Shows characters that could hide a part of a change in a terminal as `\u{..}`.
+fn visible(line: &str) -> String {
+    let mut shown = String::with_capacity(line.len());
+    for c in line.chars() {
+        match c {
+            '\t' => shown.push(c),
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}' => shown.extend(c.escape_unicode()),
+            c if c.is_control() => shown.extend(c.escape_unicode()),
+            c => shown.push(c),
+        }
+    }
+    shown
+}
+
+/// Prints a line above the progress bar. `ProgressBar::println` prints nothing if the
+/// output is a file or a pipe. It panics if nobody reads the output, so that no
+/// more edits are made.
+fn print_above(pb: &ProgressBar, line: impl std::fmt::Display) {
+    pb.suspend(|| {
+        console::Term::stdout()
+            .write_line(&line.to_string())
+            .expect("the output can be written")
+    });
+}
+
 fn print_skipped(pb: &ProgressBar, title: &Title, reason: &str, cat: &Catalog) {
-    pb.println(format!(
-        "  {} {} ({reason})",
-        style("→").yellow(),
-        fmt1(cat.msg_skipped_page, "page", &title.display)
-    ));
+    print_above(
+        pb,
+        format!(
+            "  {} {} ({reason})",
+            style("→").yellow(),
+            fmt1(cat.msg_skipped_page, "page", &title.display)
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -475,6 +534,28 @@ mod tests {
         .expect("stops without an error");
 
         assert_eq!(client.edits.into_inner(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_batch_skips_redirects_and_repeated_pages() {
+        let mut client = MockMwClient::new();
+        client.add_page("Redirect", "#REDIRECT [[a  b]]");
+        client.pages.get_mut("Redirect").unwrap().is_redirect = true;
+        client.add_page("Page", "a  b");
+        client.add_page("page", "a  b");
+        client.pages.get_mut("page").unwrap().title.display = "Page".to_string();
+        let pages = ["Redirect", "Page", "page", "Page"];
+        let saved = batch_edits(client, test_args(true, false), &pages).await;
+        assert_eq!(saved, 1);
+    }
+
+    #[test]
+    fn test_visible() {
+        assert_eq!(visible("-\tGröße 東京 😀"), "-\tGröße 東京 😀");
+        assert_eq!(
+            visible("a\u{9b}\u{1b}[2K\u{202e}\u{ad}\u{e0041}b"),
+            "a\\u{9b}\\u{1b}[2K\\u{202e}\\u{ad}\\u{e0041}b"
+        );
     }
 
     #[tokio::test]

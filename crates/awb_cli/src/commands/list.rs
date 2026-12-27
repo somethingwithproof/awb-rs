@@ -171,6 +171,13 @@ pub(super) async fn read_page_list(path: &Path, cat: &Catalog) -> Result<Vec<Tit
     if titles.is_empty() {
         anyhow::bail!("No page titles in {}", path.display());
     }
+    // The wiki reads `A|B` as two titles.
+    if let Some(title) = titles
+        .iter()
+        .find(|t| t.name.contains(|c: char| c == '|' || c.is_control()))
+    {
+        anyhow::bail!("{:?} in {} is not a page title", title.name, path.display());
+    }
     Ok(titles)
 }
 
@@ -195,6 +202,7 @@ async fn fetch_from_file(file_path: &Path, cat: &Catalog) -> Result<Vec<Title>> 
         .context(cat.err_read_file)?;
 
     let titles: Vec<Title> = content
+        .trim_start_matches('\u{feff}') // Some editors put it at the start of a file.
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
@@ -334,5 +342,22 @@ mod tests {
             err.to_string()
                 .contains(Locale::Ja.catalog().err_file_too_large)
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_page_list() {
+        let dir = crate::commands::test_support::TestTempDir::new("pages");
+        let path = dir.path().join("pages.txt");
+        let cat = Locale::En.catalog();
+
+        std::fs::write(&path, "\u{feff}First\r\n\n  Second page \n").unwrap();
+        let titles = read_page_list(&path, cat).await.unwrap();
+        let names: Vec<_> = titles.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["First", "Second page"]);
+
+        for text in ["", "A\nB|C", "A\u{1f}B"] {
+            std::fs::write(&path, text).unwrap();
+            assert!(read_page_list(&path, cat).await.is_err(), "{text:?}");
+        }
     }
 }

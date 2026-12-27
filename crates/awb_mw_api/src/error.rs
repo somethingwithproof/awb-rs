@@ -25,11 +25,11 @@ pub enum MwApiError {
     #[error("Service unavailable (503)")]
     ServiceUnavailable,
 
-    #[error("Edit conflict: base={base_rev:?}, current={current_rev:?}")]
-    EditConflict {
-        base_rev: RevisionId,
-        current_rev: RevisionId,
-    },
+    #[error("Edit conflict: the same text has changed since revision {}", base_rev.0)]
+    EditConflict { base_rev: RevisionId },
+
+    #[error("An answer from the wiki was lost, so the edit may have been saved. Then: {0}")]
+    EditUnconfirmed(Box<MwApiError>),
 
     #[error("Token expired, refresh needed")]
     BadToken,
@@ -54,16 +54,22 @@ impl MwApiError {
     /// The server asked for a pause that has not been waited out, so the caller
     /// must not go on to its next request.
     pub fn is_server_delay(&self) -> bool {
-        matches!(
-            self,
-            Self::MaxLag { .. } | Self::RateLimited { .. } | Self::RetryAfterTooLong { .. }
-        )
+        match self {
+            Self::MaxLag { .. } | Self::RateLimited { .. } | Self::RetryAfterTooLong { .. } => true,
+            Self::EditUnconfirmed(cause) => cause.is_server_delay(),
+            _ => false,
+        }
     }
 
     /// No edit of this account can succeed for now, so the caller must stop.
     pub fn is_account_failure(&self) -> bool {
-        matches!(self, Self::ApiError { code, .. }
-            if code == "assertuserfailed" || code == "readonly" || code.contains("blocked"))
+        match self {
+            Self::ApiError { code, .. } => {
+                code == "assertuserfailed" || code == "readonly" || code.contains("blocked")
+            }
+            Self::EditUnconfirmed(cause) => cause.is_account_failure(),
+            _ => false,
+        }
     }
 
     /// The wiki refuses to edit this page, which says nothing about other pages.
@@ -79,7 +85,8 @@ impl MwApiError {
             | Self::ServiceUnavailable
             | Self::Deserialize(_)
             | Self::Network(_)
-            | Self::Timeout(_) => true,
+            | Self::Timeout(_)
+            | Self::EditUnconfirmed(_) => true,
             Self::ApiError { code, .. } => code.starts_with("internal_api_error"),
             _ => false,
         }
