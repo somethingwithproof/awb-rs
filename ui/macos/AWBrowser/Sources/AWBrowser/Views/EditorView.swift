@@ -6,10 +6,14 @@ import SwiftUI
 struct EditorView: View {
     let pageTitle: String
     @EnvironmentObject var sessionViewModel: SessionViewModel
+    /// The page whose text is shown, or nil while there is none.
+    @State private var page: PageInfo?
+    @State private var errorMessage: String?
     @State private var originalText = ""
     @State private var modifiedText = ""
     @State private var editSummary = "AWB-RS automated edit"
     @State private var isLoading = false
+    @State private var reloadCount = 0
     @State private var diffHtml = ""
 
     var body: some View {
@@ -95,6 +99,13 @@ struct EditorView: View {
 
                     Spacer()
 
+                    if page == nil {
+                        Button("Reload") {
+                            reloadCount += 1
+                        }
+                        .disabled(isLoading)
+                    }
+
                     Button("Open in Browser") {
                         openInBrowser()
                     }
@@ -108,64 +119,89 @@ struct EditorView: View {
                         savePage()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(modifiedText == originalText || editSummary.isEmpty)
+                    // Without the old text, a save would replace the whole page.
+                    .disabled(originalText.isEmpty || isLoading || modifiedText == originalText || editSummary.isEmpty)
                     .keyboardShortcut(.return, modifiers: .command)
                 }
             }
             .padding()
             .background(Color(.windowBackgroundColor))
         }
-        .task {
+        .task(id: [pageTitle, String(reloadCount)]) {
             await loadPage()
         }
-        .onChange(of: pageTitle) {
-            Task {
-                await loadPage()
-            }
+        .alert(
+            "Error",
+            isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
+        ) {
+            Button("OK") {}
+        } message: {
+            Text(errorMessage ?? "")
         }
     }
 
     private func loadPage() async {
+        guard !Task.isCancelled else { return }
         isLoading = true
+        // The text of the last page must not be saved under this title.
+        page = nil
+        originalText = ""
+        modifiedText = ""
+        diffHtml = ""
         do {
             let pageInfo = try await sessionViewModel.getPage(title: pageTitle)
+            guard !Task.isCancelled else { return }
+            page = pageInfo
             originalText = pageInfo.wikitext
             modifiedText = pageInfo.wikitext
-            diffHtml = ""
         } catch {
-            print("Error loading page: \(error)")
+            guard !Task.isCancelled else { return }
+            errorMessage = "The page could not be loaded: \(error)"
         }
         isLoading = false
     }
 
     private func applyRules() {
+        guard !originalText.isEmpty, !isLoading else { return }
+        let (text, revision) = (originalText, page?.revision)
         isLoading = true
         Task {
             do {
-                let result = try await sessionViewModel.applyRules(content: originalText)
+                let result = try await sessionViewModel.applyRules(content: text)
+                guard page?.revision == revision else {
+                    isLoading = false
+                    return
+                }
                 modifiedText = result.newWikitext
                 editSummary = result.summary
                 diffHtml = result.diffHtml
             } catch {
-                print("Error applying rules: \(error)")
+                errorMessage = "The rules were not applied: \(error)"
             }
             isLoading = false
         }
     }
 
     private func savePage() {
+        guard let page, !isLoading else { return }
+        let (listedTitle, text, summary) = (pageTitle, modifiedText, editSummary)
         isLoading = true
         Task {
             do {
                 try await sessionViewModel.savePage(
-                    title: pageTitle,
-                    content: modifiedText,
-                    summary: editSummary
+                    page,
+                    content: text,
+                    summary: summary
                 )
-                sessionViewModel.markPageAsProcessed(pageTitle)
-                // Move to next page
+                sessionViewModel.markPageAsProcessed(listedTitle)
+                // The next save must start from the text that is on the wiki now.
+                if self.page?.revision == page.revision {
+                    // Loading it also turns off isLoading.
+                    reloadCount += 1
+                    return
+                }
             } catch {
-                print("Error saving page: \(error)")
+                errorMessage = "The page was not saved: \(error)"
             }
             isLoading = false
         }

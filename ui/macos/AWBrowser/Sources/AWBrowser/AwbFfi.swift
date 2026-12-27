@@ -3,6 +3,7 @@
 
 // swiftlint:disable all
 import Foundation
+
 import AwbFfiC
 
 fileprivate extension RustBuffer {
@@ -32,6 +33,74 @@ fileprivate extension RustBuffer {
 fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
+    }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
     }
 }
 
@@ -465,7 +534,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -481,7 +554,8 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
@@ -561,7 +635,7 @@ public func FfiConverterTypePageInfo_lift(_ buf: RustBuffer) throws -> PageInfo 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePageInfo_lower(_ value: PageInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypePageInfo_lower(_ value: PageInfo) -> RustBuffer {
     return FfiConverterTypePageInfo.lower(value)
 }
 
@@ -611,7 +685,7 @@ public func FfiConverterTypeSessionHandle_lift(_ buf: RustBuffer) throws -> Sess
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSessionHandle_lower(_ value: SessionHandle) -> RustBuffer {
+@Sendable public func FfiConverterTypeSessionHandle_lower(_ value: SessionHandle) -> RustBuffer {
     return FfiConverterTypeSessionHandle.lower(value)
 }
 
@@ -681,12 +755,13 @@ public func FfiConverterTypeTransformResult_lift(_ buf: RustBuffer) throws -> Tr
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTransformResult_lower(_ value: TransformResult) -> RustBuffer {
+@Sendable public func FfiConverterTypeTransformResult_lower(_ value: TransformResult) -> RustBuffer {
     return FfiConverterTypeTransformResult.lower(value)
 }
 
 
-public enum FfiError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+public 
+enum FfiError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
@@ -811,7 +886,7 @@ public func FfiConverterTypeFfiError_lift(_ buf: RustBuffer) throws -> FfiError 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiError_lower(_ value: FfiError) -> RustBuffer {
+@Sendable public func FfiConverterTypeFfiError_lower(_ value: FfiError) -> RustBuffer {
     return FfiConverterTypeFfiError.lower(value)
 }
 
@@ -841,65 +916,74 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 }
 public func applyRules(handle: SessionHandle, content: String, rulesJson: String)throws  -> TransformResult  {
     return try  FfiConverterTypeTransformResult_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
     uniffi_awb_ffi_fn_func_apply_rules(
         FfiConverterTypeSessionHandle_lower(handle),
         FfiConverterString.lower(content),
-        FfiConverterString.lower(rulesJson),$0
+        FfiConverterString.lower(rulesJson),uniffiCallStatus
     )
 })
 }
 public func computeDiff(oldText: String, newText: String) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_awb_ffi_fn_func_compute_diff(
         FfiConverterString.lower(oldText),
-        FfiConverterString.lower(newText),$0
+        FfiConverterString.lower(newText),uniffiCallStatus
     )
 })
 }
 public func createSession(wikiUrl: String, username: String, password: String)throws  -> SessionHandle  {
     return try  FfiConverterTypeSessionHandle_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
     uniffi_awb_ffi_fn_func_create_session(
         FfiConverterString.lower(wikiUrl),
         FfiConverterString.lower(username),
-        FfiConverterString.lower(password),$0
+        FfiConverterString.lower(password),uniffiCallStatus
     )
 })
 }
 public func destroySession(handle: SessionHandle)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
     uniffi_awb_ffi_fn_func_destroy_session(
-        FfiConverterTypeSessionHandle_lower(handle),$0
+        FfiConverterTypeSessionHandle_lower(handle),uniffiCallStatus
     )
 }
 }
 public func fetchList(handle: SessionHandle, source: String, query: String)throws  -> [String]  {
     return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
     uniffi_awb_ffi_fn_func_fetch_list(
         FfiConverterTypeSessionHandle_lower(handle),
         FfiConverterString.lower(source),
-        FfiConverterString.lower(query),$0
+        FfiConverterString.lower(query),uniffiCallStatus
     )
 })
 }
 public func getPage(handle: SessionHandle, title: String)throws  -> PageInfo  {
     return try  FfiConverterTypePageInfo_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
     uniffi_awb_ffi_fn_func_get_page(
         FfiConverterTypeSessionHandle_lower(handle),
-        FfiConverterString.lower(title),$0
+        FfiConverterString.lower(title),uniffiCallStatus
     )
 })
 }
 public func login(handle: SessionHandle)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
     uniffi_awb_ffi_fn_func_login(
-        FfiConverterTypeSessionHandle_lower(handle),$0
+        FfiConverterTypeSessionHandle_lower(handle),uniffiCallStatus
     )
 }
 }
-public func savePage(handle: SessionHandle, title: String, content: String, summary: String)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+public func savePage(handle: SessionHandle, title: String, content: String, summary: String, baseRevision: UInt64)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
     uniffi_awb_ffi_fn_func_save_page(
         FfiConverterTypeSessionHandle_lower(handle),
         FfiConverterString.lower(title),
         FfiConverterString.lower(content),
-        FfiConverterString.lower(summary),$0
+        FfiConverterString.lower(summary),
+        FfiConverterUInt64.lower(baseRevision),uniffiCallStatus
     )
 }
 }
@@ -913,34 +997,34 @@ private enum InitializationResult {
 // the code inside is only computed once.
 private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 30
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_awb_ffi_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_apply_rules() != 34655) {
+    if (uniffi_awb_ffi_checksum_func_apply_rules() != 27916) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_compute_diff() != 44491) {
+    if (uniffi_awb_ffi_checksum_func_compute_diff() != 33186) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_create_session() != 2237) {
+    if (uniffi_awb_ffi_checksum_func_create_session() != 14041) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_destroy_session() != 37681) {
+    if (uniffi_awb_ffi_checksum_func_destroy_session() != 51481) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_fetch_list() != 40947) {
+    if (uniffi_awb_ffi_checksum_func_fetch_list() != 12857) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_get_page() != 28400) {
+    if (uniffi_awb_ffi_checksum_func_get_page() != 61075) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_login() != 36754) {
+    if (uniffi_awb_ffi_checksum_func_login() != 14095) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_save_page() != 28640) {
+    if (uniffi_awb_ffi_checksum_func_save_page() != 19911) {
         return InitializationResult.apiChecksumMismatch
     }
 

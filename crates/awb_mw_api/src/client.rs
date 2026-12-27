@@ -20,6 +20,8 @@ pub struct EditRequest {
     pub bot: bool,
     /// The revision that `text` was made from.
     pub base_revision: RevisionId,
+    /// Not sent. With a base timestamp, MediaWiki ignores conflicts with edits of the
+    /// same account and with edits made in the same second.
     pub base_timestamp: String,
     pub start_timestamp: String,
     pub section: Option<u32>,
@@ -379,7 +381,6 @@ impl MediaWikiClient for ReqwestMwClient {
                 ("text".to_string(), edit.text.clone()),
                 ("summary".to_string(), edit.summary.clone()),
                 ("token".to_string(), csrf),
-                ("basetimestamp".to_string(), edit.base_timestamp.clone()),
                 ("starttimestamp".to_string(), edit.start_timestamp.clone()),
                 ("baserevid".to_string(), edit.base_revision.0.to_string()),
                 // Never create a page, and never edit after the login was lost.

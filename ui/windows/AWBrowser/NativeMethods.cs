@@ -66,13 +66,13 @@ public static class NativeMethods
     /// Destroys a session handle and releases associated resources.
     /// </summary>
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr destroy_session(SessionHandle handle);
+    public static extern int destroy_session(SessionHandle handle);
 
     /// <summary>
     /// Logs in the session with stored credentials.
     /// </summary>
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr login(SessionHandle handle);
+    public static extern int login(SessionHandle handle);
 
     /// <summary>
     /// Fetches a list of page titles from the specified source and query.
@@ -89,10 +89,11 @@ public static class NativeMethods
     public static extern IntPtr get_page(SessionHandle handle, string title);
 
     /// <summary>
-    /// Saves a page with the specified content and summary.
+    /// Saves a page with the specified content and summary. The base revision
+    /// is that of the PageInfo whose text was edited. Returns 0 if it was saved.
     /// </summary>
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
-    public static extern IntPtr save_page(SessionHandle handle, string title, string content, string summary);
+    public static extern int save_page(SessionHandle handle, string title, string content, string summary, ulong base_revision);
 
     /// <summary>
     /// Applies rules/transformations to content.

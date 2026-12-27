@@ -82,7 +82,7 @@ let page = try getPage(handle: handle, title: "Main Page")
 let result = try applyRules(
     handle: handle,
     content: page.wikitext,
-    rulesJson: "{\"enabled_rules\":[]}"
+    rulesJson: "{\"rules\":[]}"
 )
 
 // Save
@@ -90,7 +90,8 @@ try savePage(
     handle: handle,
     title: "Main Page",
     content: result.newWikitext,
-    summary: result.summary
+    summary: result.summary,
+    baseRevision: page.revision
 )
 ```
 
@@ -108,8 +109,10 @@ Runtime dependency on `libawb_ffi.dylib` in:
 
 ### Adding Features
 1. Update Rust FFI in `crates/awb_ffi/`
-2. Regenerate bindings: `cargo build --package awb_ffi`
-3. Copy new bindings to `Sources/AWBrowser/AwbFfi.swift`
+2. Regenerate bindings: `cargo run -p gen_swift_bindings` in the repository root
+3. Copy `awb_ffi.swift` from `Sources/AWBrowser/Generated/` to `Sources/AWBrowser/AwbFfi.swift` and
+   replace its `canImport(awb_ffiFFI)` block with `import AwbFfiC`. Copy the header to
+   `Sources/AwbFfiC/`, then delete `Generated/`
 4. Update ViewModels to use new functions
 
 ## License

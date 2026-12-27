@@ -315,6 +315,7 @@ dependencies = [
  "tokio",
  "uniffi",
  "url",
+ "wiremock",
 ]
 
 [[package]]

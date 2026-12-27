@@ -293,11 +293,14 @@ pub fn apply_rules(
     })
 }
 
+/// Saves a page. `base_revision` is the revision of the `PageInfo` whose text was edited.
+/// The wiki refuses the edit if the same text has changed since then.
 pub fn save_page(
     handle: SessionHandle,
     title: String,
     content: String,
     summary: String,
+    base_revision: u64,
 ) -> Result<(), FfiError> {
     // Validate inputs
     if title.is_empty() {
@@ -308,6 +311,9 @@ pub fn save_page(
     }
     if summary.is_empty() {
         return Err(FfiError::ParseError("Summary cannot be empty".to_string()));
+    }
+    if base_revision == 0 {
+        return Err(FfiError::ParseError("Base revision is missing".to_string()));
     }
 
     let sessions = SESSIONS.lock();
@@ -323,26 +329,26 @@ pub fn save_page(
 
     let page_title = Title::new(Namespace::MAIN, &title);
 
-    // First fetch the page to get base timestamp
-    let page = TOKIO_RUNTIME
-        .block_on(async { client.get_page(&page_title).await })
-        .map_err(|e| FfiError::NetworkError(format!("Failed to fetch page for edit: {}", e)))?;
-
     let edit_request = EditRequest {
         title: page_title,
         text: content,
         summary,
         minor: true,
         bot: true,
-        base_revision: page.revision,
-        base_timestamp: edit_timestamp(page.timestamp),
+        base_revision: RevisionId(base_revision),
+        base_timestamp: String::new(),
         start_timestamp: edit_timestamp(chrono::Utc::now()),
         section: None,
     };
 
     let response = TOKIO_RUNTIME
         .block_on(async { client.edit_page(&edit_request).await })
-        .map_err(|e| FfiError::NetworkError(format!("Failed to save page: {}", e)))?;
+        .map_err(|e| match e {
+            awb_mw_api::error::MwApiError::EditConflict { .. } => FfiError::NetworkError(
+                "The same text has changed on the wiki since this page was opened".to_string(),
+            ),
+            e => FfiError::NetworkError(format!("Failed to save page: {e}")),
+        })?;
 
     if response.result != "Success" {
         return Err(FfiError::NetworkError(format!(
@@ -534,6 +540,7 @@ mod tests {
             "".to_string(), // Empty title
             "content".to_string(),
             "summary".to_string(),
+            1,
         );
 
         assert!(result.is_err());
@@ -557,6 +564,7 @@ mod tests {
             "Test Page".to_string(),
             "".to_string(), // Empty content
             "summary".to_string(),
+            1,
         );
 
         assert!(result.is_err());
@@ -580,6 +588,7 @@ mod tests {
             "Test Page".to_string(),
             "content".to_string(),
             "".to_string(), // Empty summary
+            1,
         );
 
         assert!(result.is_err());
@@ -587,6 +596,18 @@ mod tests {
             Err(FfiError::ParseError(msg)) => assert!(msg.contains("Summary")),
             _ => panic!("Expected ParseError for empty summary"),
         }
+    }
+
+    #[test]
+    fn test_save_page_needs_the_revision_that_was_edited() {
+        let result = save_page(
+            SessionHandle { id: u64::MAX },
+            "Test Page".to_string(),
+            "content".to_string(),
+            "summary".to_string(),
+            0,
+        );
+        assert!(matches!(result, Err(FfiError::ParseError(m)) if m.contains("Base revision")));
     }
 
     #[test]

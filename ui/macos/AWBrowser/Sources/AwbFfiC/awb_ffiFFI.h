@@ -280,7 +280,7 @@ void uniffi_awb_ffi_fn_func_login(RustBuffer handle, RustCallStatus *_Nonnull ou
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AWB_FFI_FN_FUNC_SAVE_PAGE
 #define UNIFFI_FFIDEF_UNIFFI_AWB_FFI_FN_FUNC_SAVE_PAGE
-void uniffi_awb_ffi_fn_func_save_page(RustBuffer handle, RustBuffer title, RustBuffer content, RustBuffer summary, RustCallStatus *_Nonnull out_status
+void uniffi_awb_ffi_fn_func_save_page(RustBuffer handle, RustBuffer title, RustBuffer content, RustBuffer summary, uint64_t base_revision, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_AWB_FFI_RUSTBUFFER_ALLOC
