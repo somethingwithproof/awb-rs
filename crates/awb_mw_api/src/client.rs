@@ -392,6 +392,15 @@ impl MediaWikiClient for ReqwestMwClient {
         let mut token_refreshed = false;
         // An earlier try may have been saved although its answer got lost.
         let answer_lost = std::sync::atomic::AtomicBool::new(false);
+        let refused = |error: MwApiError| {
+            if answer_lost.load(std::sync::atomic::Ordering::Relaxed)
+                && !error.is_edit_outcome_unknown()
+            {
+                MwApiError::EditUnconfirmed(Box::new(error))
+            } else {
+                error
+            }
+        };
         loop {
             // Get or fetch CSRF token
             let csrf = {
@@ -400,7 +409,7 @@ impl MediaWikiClient for ReqwestMwClient {
                     Some(t) => t.clone(),
                     None => {
                         drop(token);
-                        self.fetch_csrf_token().await?
+                        self.fetch_csrf_token().await.map_err(refused)?
                     }
                 }
             };
@@ -442,16 +451,8 @@ impl MediaWikiClient for ReqwestMwClient {
                     }
                     answer
                 })
-                .await?;
-            let refused = |error: MwApiError| {
-                if answer_lost.load(std::sync::atomic::Ordering::Relaxed)
-                    && !error.is_account_failure()
-                {
-                    MwApiError::EditUnconfirmed(Box::new(error))
-                } else {
-                    error
-                }
-            };
+                .await
+                .map_err(refused)?;
 
             // Check errors
             if let Some(error) = resp.get("error") {

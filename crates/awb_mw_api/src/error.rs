@@ -54,16 +54,22 @@ impl MwApiError {
     /// The server asked for a pause that has not been waited out, so the caller
     /// must not go on to its next request.
     pub fn is_server_delay(&self) -> bool {
-        matches!(
-            self,
-            Self::MaxLag { .. } | Self::RateLimited { .. } | Self::RetryAfterTooLong { .. }
-        )
+        match self {
+            Self::MaxLag { .. } | Self::RateLimited { .. } | Self::RetryAfterTooLong { .. } => true,
+            Self::EditUnconfirmed(cause) => cause.is_server_delay(),
+            _ => false,
+        }
     }
 
     /// No edit of this account can succeed for now, so the caller must stop.
     pub fn is_account_failure(&self) -> bool {
-        matches!(self, Self::ApiError { code, .. }
-            if code == "assertuserfailed" || code == "readonly" || code.contains("blocked"))
+        match self {
+            Self::ApiError { code, .. } => {
+                code == "assertuserfailed" || code == "readonly" || code.contains("blocked")
+            }
+            Self::EditUnconfirmed(cause) => cause.is_account_failure(),
+            _ => false,
+        }
     }
 
     /// The wiki refuses to edit this page, which says nothing about other pages.

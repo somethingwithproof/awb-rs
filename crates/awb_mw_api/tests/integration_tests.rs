@@ -272,6 +272,54 @@ async fn test_get_page_reads_empty_pages_and_redirects() {
     assert!(!read_page(|_| ()).await.unwrap().is_redirect);
 }
 
+#[tokio::test]
+async fn test_edit_page_without_a_new_token_may_be_saved() {
+    let server = MockServer::start().await;
+    let token = serde_json::json!({"query": {"tokens": {"csrftoken": "token+"}}});
+    for (verb, answer) in [
+        ("GET", ResponseTemplate::new(200).set_body_json(token)),
+        ("POST", ResponseTemplate::new(503)),
+    ] {
+        Mock::given(method(verb))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"query": {}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": {"code": "badtoken", "info": "x"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = single_retry_client(&server.uri())
+        .edit_page(&test_edit())
+        .await
+        .unwrap_err();
+
+    assert!(error.is_edit_outcome_unknown(), "{error}");
+}
+
+fn test_edit() -> EditRequest {
+    EditRequest {
+        title: Title::new(Namespace(0), "Test Page"),
+        text: "text".to_string(),
+        summary: "summary".to_string(),
+        minor: true,
+        bot: true,
+        base_revision: RevisionId(1),
+        start_timestamp: "2024-01-15T10:31:00Z".to_string(),
+        section: None,
+    }
+}
+
 /// Sends an edit whose first answer is lost, and answers the second try with `body`.
 async fn edit_after_a_lost_answer(body: serde_json::Value) -> Result<EditResponse, MwApiError> {
     let server = MockServer::start().await;
@@ -291,17 +339,9 @@ async fn edit_after_a_lost_answer(body: serde_json::Value) -> Result<EditRespons
         .expect(1)
         .mount(&server)
         .await;
-    let edit = EditRequest {
-        title: Title::new(Namespace(0), "Test Page"),
-        text: "text".to_string(),
-        summary: "summary".to_string(),
-        minor: true,
-        bot: true,
-        base_revision: RevisionId(1),
-        start_timestamp: "2024-01-15T10:31:00Z".to_string(),
-        section: None,
-    };
-    single_retry_client(&server.uri()).edit_page(&edit).await
+    single_retry_client(&server.uri())
+        .edit_page(&test_edit())
+        .await
 }
 
 #[tokio::test]
@@ -320,6 +360,13 @@ async fn test_edit_page_refused_after_a_lost_answer_may_be_saved() {
         .await
         .unwrap_err();
     assert!(error.is_account_failure(), "{error}");
+    assert!(error.is_edit_outcome_unknown(), "{error}");
+
+    let error = edit_after_a_lost_answer(json!({"error": {"code": "ratelimited", "info": "x"}}))
+        .await
+        .unwrap_err();
+    assert!(error.is_server_delay(), "{error}");
+    assert!(error.is_edit_outcome_unknown(), "{error}");
 
     let saved = edit_after_a_lost_answer(json!({"edit": {"result": "Success", "nochange": true}}));
     assert!(saved.await.is_ok());
