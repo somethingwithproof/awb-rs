@@ -90,7 +90,9 @@ try savePage(
     handle: handle,
     title: "Main Page",
     content: result.newWikitext,
-    summary: result.summary
+    summary: result.summary,
+    baseRevision: page.revision,
+    baseTimestamp: page.timestamp
 )
 ```
 

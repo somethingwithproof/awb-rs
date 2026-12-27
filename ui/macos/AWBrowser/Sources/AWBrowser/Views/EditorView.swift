@@ -6,6 +6,9 @@ import SwiftUI
 struct EditorView: View {
     let pageTitle: String
     @EnvironmentObject var sessionViewModel: SessionViewModel
+    /// The page whose text is shown, or nil while there is none.
+    @State private var page: PageInfo?
+    @State private var errorMessage: String?
     @State private var originalText = ""
     @State private var modifiedText = ""
     @State private var editSummary = "AWB-RS automated edit"
@@ -108,32 +111,42 @@ struct EditorView: View {
                         savePage()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(modifiedText == originalText || editSummary.isEmpty)
+                    .disabled(page == nil || isLoading || modifiedText == originalText || editSummary.isEmpty)
                     .keyboardShortcut(.return, modifiers: .command)
                 }
             }
             .padding()
             .background(Color(.windowBackgroundColor))
         }
-        .task {
+        .task(id: pageTitle) {
             await loadPage()
         }
-        .onChange(of: pageTitle) {
-            Task {
-                await loadPage()
-            }
+        .alert(
+            "Error",
+            isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
+        ) {
+            Button("OK") {}
+        } message: {
+            Text(errorMessage ?? "")
         }
     }
 
     private func loadPage() async {
         isLoading = true
+        // The text of the last page must not be saved under this title.
+        page = nil
+        originalText = ""
+        modifiedText = ""
+        diffHtml = ""
         do {
             let pageInfo = try await sessionViewModel.getPage(title: pageTitle)
+            guard !Task.isCancelled else { return }
+            page = pageInfo
             originalText = pageInfo.wikitext
             modifiedText = pageInfo.wikitext
-            diffHtml = ""
         } catch {
-            print("Error loading page: \(error)")
+            guard !Task.isCancelled else { return }
+            errorMessage = "The page could not be loaded: \(error)"
         }
         isLoading = false
     }
@@ -154,18 +167,20 @@ struct EditorView: View {
     }
 
     private func savePage() {
+        guard let page else { return }
+        let listedTitle = pageTitle
         isLoading = true
         Task {
             do {
                 try await sessionViewModel.savePage(
-                    title: pageTitle,
+                    page,
                     content: modifiedText,
                     summary: editSummary
                 )
-                sessionViewModel.markPageAsProcessed(pageTitle)
+                sessionViewModel.markPageAsProcessed(listedTitle)
                 // Move to next page
             } catch {
-                print("Error saving page: \(error)")
+                errorMessage = "The page was not saved: \(error)"
             }
             isLoading = false
         }

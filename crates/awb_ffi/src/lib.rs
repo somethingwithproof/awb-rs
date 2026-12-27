@@ -293,11 +293,16 @@ pub fn apply_rules(
     })
 }
 
+/// Saves a page. `base_revision` and `base_timestamp` are those of the `PageInfo` whose
+/// text was edited. The wiki uses them to refuse the edit if somebody else has changed
+/// the same text since then.
 pub fn save_page(
     handle: SessionHandle,
     title: String,
     content: String,
     summary: String,
+    base_revision: u64,
+    base_timestamp: String,
 ) -> Result<(), FfiError> {
     // Validate inputs
     if title.is_empty() {
@@ -309,6 +314,11 @@ pub fn save_page(
     if summary.is_empty() {
         return Err(FfiError::ParseError("Summary cannot be empty".to_string()));
     }
+    if base_revision == 0 {
+        return Err(FfiError::ParseError("Base revision is missing".to_string()));
+    }
+    let base_timestamp = chrono::DateTime::parse_from_rfc3339(&base_timestamp)
+        .map_err(|e| FfiError::ParseError(format!("Invalid base timestamp: {e}")))?;
 
     let sessions = SESSIONS.lock();
     let session = sessions.get(&handle.id).ok_or(FfiError::SessionNotFound)?;
@@ -323,26 +333,26 @@ pub fn save_page(
 
     let page_title = Title::new(Namespace::MAIN, &title);
 
-    // First fetch the page to get base timestamp
-    let page = TOKIO_RUNTIME
-        .block_on(async { client.get_page(&page_title).await })
-        .map_err(|e| FfiError::NetworkError(format!("Failed to fetch page for edit: {}", e)))?;
-
     let edit_request = EditRequest {
         title: page_title,
         text: content,
         summary,
         minor: true,
         bot: true,
-        base_revision: page.revision,
-        base_timestamp: edit_timestamp(page.timestamp),
+        base_revision: RevisionId(base_revision),
+        base_timestamp: edit_timestamp(base_timestamp.to_utc()),
         start_timestamp: edit_timestamp(chrono::Utc::now()),
         section: None,
     };
 
     let response = TOKIO_RUNTIME
         .block_on(async { client.edit_page(&edit_request).await })
-        .map_err(|e| FfiError::NetworkError(format!("Failed to save page: {}", e)))?;
+        .map_err(|e| match e {
+            awb_mw_api::error::MwApiError::EditConflict { .. } => FfiError::NetworkError(
+                "Somebody else has changed the same text since this page was opened".to_string(),
+            ),
+            e => FfiError::NetworkError(format!("Failed to save page: {e}")),
+        })?;
 
     if response.result != "Success" {
         return Err(FfiError::NetworkError(format!(
@@ -534,6 +544,8 @@ mod tests {
             "".to_string(), // Empty title
             "content".to_string(),
             "summary".to_string(),
+            1,
+            "2026-01-01T00:00:00+00:00".to_string(),
         );
 
         assert!(result.is_err());
@@ -557,6 +569,8 @@ mod tests {
             "Test Page".to_string(),
             "".to_string(), // Empty content
             "summary".to_string(),
+            1,
+            "2026-01-01T00:00:00+00:00".to_string(),
         );
 
         assert!(result.is_err());
@@ -580,12 +594,36 @@ mod tests {
             "Test Page".to_string(),
             "content".to_string(),
             "".to_string(), // Empty summary
+            1,
+            "2026-01-01T00:00:00+00:00".to_string(),
         );
 
         assert!(result.is_err());
         match result {
             Err(FfiError::ParseError(msg)) => assert!(msg.contains("Summary")),
             _ => panic!("Expected ParseError for empty summary"),
+        }
+    }
+
+    #[test]
+    fn test_save_page_needs_the_revision_that_was_edited() {
+        for (revision, timestamp, message) in [
+            (0, "2026-01-01T00:00:00+00:00", "Base revision"),
+            (1, "", "base timestamp"),
+            (1, "yesterday", "base timestamp"),
+        ] {
+            let result = save_page(
+                SessionHandle { id: u64::MAX },
+                "Test Page".to_string(),
+                "content".to_string(),
+                "summary".to_string(),
+                revision,
+                timestamp.to_string(),
+            );
+            match result {
+                Err(FfiError::ParseError(msg)) => assert!(msg.contains(message), "{msg}"),
+                other => panic!("Expected ParseError, got {other:?}"),
+            }
         }
     }
 

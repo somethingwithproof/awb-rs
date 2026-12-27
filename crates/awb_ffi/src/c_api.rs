@@ -154,7 +154,8 @@ pub unsafe extern "C" fn get_page(handle: SessionHandle, title: *const c_char) -
     }
 }
 
-/// Saves a page with the specified content and summary.
+/// Saves a page with the specified content and summary. The base revision and timestamp
+/// are those of the page whose text was edited.
 ///
 /// # Safety
 /// Caller must ensure all string parameters are valid UTF-8.
@@ -164,8 +165,10 @@ pub unsafe extern "C" fn save_page(
     title: *const c_char,
     content: *const c_char,
     summary: *const c_char,
+    base_revision: u64,
+    base_timestamp: *const c_char,
 ) -> i32 {
-    if title.is_null() || content.is_null() || summary.is_null() {
+    if title.is_null() || content.is_null() || summary.is_null() || base_timestamp.is_null() {
         return -1;
     }
 
@@ -184,7 +187,19 @@ pub unsafe extern "C" fn save_page(
         Err(_) => return -1,
     };
 
-    match ffi_save_page(handle, title_str, content_str, summary_str) {
+    let base_timestamp_str = match CStr::from_ptr(base_timestamp).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+
+    match ffi_save_page(
+        handle,
+        title_str,
+        content_str,
+        summary_str,
+        base_revision,
+        base_timestamp_str,
+    ) {
         Ok(_) => 0,
         Err(_) => -1,
     }

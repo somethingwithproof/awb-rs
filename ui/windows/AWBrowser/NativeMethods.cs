@@ -89,10 +89,11 @@ public static class NativeMethods
     public static extern IntPtr get_page(SessionHandle handle, string title);
 
     /// <summary>
-    /// Saves a page with the specified content and summary.
+    /// Saves a page with the specified content and summary. The base revision and
+    /// timestamp are those of the PageInfo whose text was edited.
     /// </summary>
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
-    public static extern IntPtr save_page(SessionHandle handle, string title, string content, string summary);
+    public static extern IntPtr save_page(SessionHandle handle, string title, string content, string summary, ulong base_revision, string base_timestamp);
 
     /// <summary>
     /// Applies rules/transformations to content.

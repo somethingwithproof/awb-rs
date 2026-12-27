@@ -77,12 +77,20 @@ class SessionViewModel: ObservableObject {
         return try AWBrowser.applyRules(handle: handle, content: content, rulesJson: rulesJson)
     }
 
-    func savePage(title: String, content: String, summary: String) async throws {
+    /// Saves the text of `page`. The wiki refuses it if the same text has changed since.
+    func savePage(_ page: PageInfo, content: String, summary: String) async throws {
         guard let handle = sessionHandle else {
             throw SessionError.notLoggedIn
         }
 
-        try AWBrowser.savePage(handle: handle, title: title, content: content, summary: summary)
+        try AWBrowser.savePage(
+            handle: handle,
+            title: page.title,
+            content: content,
+            summary: summary,
+            baseRevision: page.revision,
+            baseTimestamp: page.timestamp
+        )
         savedCount += 1
     }
 
