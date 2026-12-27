@@ -141,6 +141,7 @@ struct EditorView: View {
     }
 
     private func loadPage() async {
+        guard !Task.isCancelled else { return }
         isLoading = true
         // The text of the last page must not be saved under this title.
         page = nil
@@ -161,6 +162,7 @@ struct EditorView: View {
     }
 
     private func applyRules() {
+        guard !originalText.isEmpty, !isLoading else { return }
         let (text, revision) = (originalText, page?.revision)
         isLoading = true
         Task {
@@ -181,7 +183,7 @@ struct EditorView: View {
     }
 
     private func savePage() {
-        guard let page else { return }
+        guard let page, !isLoading else { return }
         let (listedTitle, text, summary) = (pageTitle, modifiedText, editSummary)
         isLoading = true
         Task {
@@ -193,9 +195,11 @@ struct EditorView: View {
                 )
                 sessionViewModel.markPageAsProcessed(listedTitle)
                 // The next save must start from the text that is on the wiki now.
-                // Loading it also turns off isLoading.
-                reloadCount += 1
-                return
+                if self.page?.revision == page.revision {
+                    // Loading it also turns off isLoading.
+                    reloadCount += 1
+                    return
+                }
             } catch {
                 errorMessage = "The page was not saved: \(error)"
             }
