@@ -243,6 +243,9 @@ async fn test_edit_page_success() {
     // Mock edit request
     Mock::given(method("POST"))
         .and(body_string_contains("action=edit"))
+        .and(body_string_contains("assert=user"))
+        .and(body_string_contains("nocreate=1"))
+        .and(body_string_contains("baserevid=98765"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "edit": {
                 "result": "Success",
@@ -266,6 +269,7 @@ async fn test_edit_page_success() {
         summary: "Test edit".to_string(),
         minor: false,
         bot: true,
+        base_revision: RevisionId(98765),
         base_timestamp: "2024-01-15T10:30:00Z".to_string(),
         start_timestamp: "2024-01-15T10:31:00Z".to_string(),
         section: None,
@@ -321,6 +325,7 @@ async fn test_edit_page_conflict() {
         summary: "Test edit".to_string(),
         minor: false,
         bot: true,
+        base_revision: RevisionId(98765),
         base_timestamp: "2024-01-15T10:30:00Z".to_string(),
         start_timestamp: "2024-01-15T10:31:00Z".to_string(),
         section: None,
@@ -529,6 +534,7 @@ async fn test_edit_page_retries_maxlag() {
         summary: "summary".to_string(),
         minor: true,
         bot: true,
+        base_revision: RevisionId(98765),
         base_timestamp: "2024-01-15T10:30:00Z".to_string(),
         start_timestamp: "2024-01-15T10:31:00Z".to_string(),
         section: None,
@@ -764,4 +770,90 @@ async fn test_redirects_are_not_followed() {
         }
         assert!(other.received_requests().await.unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn test_edit_page_reports_refused_edits() {
+    for body in [
+        serde_json::json!({"edit": {"result": "Failure", "captcha": {"type": "image"}}}),
+        serde_json::json!({"edit": {}}),
+        serde_json::json!({"error": {"code": "assertuserfailed", "info": "Not logged in"}}),
+        serde_json::json!({"error": {"code": "missingtitle", "info": "Page was deleted"}}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("meta", "tokens"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "query": {"tokens": {"csrftoken": "token+\\"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let edit = EditRequest {
+            title: Title::new(Namespace(0), "Test Page"),
+            text: "text".to_string(),
+            summary: "summary".to_string(),
+            minor: true,
+            bot: true,
+            base_revision: RevisionId(1),
+            base_timestamp: "2024-01-15T10:30:00Z".to_string(),
+            start_timestamp: "2024-01-15T10:31:00Z".to_string(),
+            section: None,
+        };
+
+        let result = create_test_client(&server.uri()).edit_page(&edit).await;
+
+        assert!(result.is_err(), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn test_has_new_messages() {
+    for (info, expected) in [
+        (serde_json::json!({"id": 1, "messages": ""}), Some(true)),
+        (serde_json::json!({"id": 1, "messages": true}), Some(true)),
+        (serde_json::json!({"id": 1, "messages": false}), Some(false)),
+        (serde_json::json!({"id": 1}), Some(false)),
+        (serde_json::Value::Null, None),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("meta", "userinfo"))
+            .and(query_param("uiprop", "hasmsg"))
+            .and(query_param("assert", "user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"query": {"userinfo": info}})),
+            )
+            .mount(&server)
+            .await;
+
+        let result = create_test_client(&server.uri()).has_new_messages().await;
+
+        assert_eq!(result.ok(), expected);
+    }
+}
+
+#[tokio::test]
+async fn test_rate_limit_in_the_body_is_a_server_delay() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("retry-after", "3600")
+                .set_body_json(serde_json::json!({"error": {"code": "ratelimited"}})),
+        )
+        .mount(&server)
+        .await;
+
+    let error = create_test_client(&server.uri())
+        .has_new_messages()
+        .await
+        .unwrap_err();
+
+    assert!(error.is_server_delay(), "{error}");
 }

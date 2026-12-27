@@ -60,6 +60,31 @@ impl MwApiError {
         )
     }
 
+    /// No edit of this account can succeed for now, so the caller must stop.
+    pub fn is_account_failure(&self) -> bool {
+        matches!(self, Self::ApiError { code, .. }
+            if code == "assertuserfailed" || code == "readonly" || code.contains("blocked"))
+    }
+
+    /// The wiki refuses to edit this page, which says nothing about other pages.
+    pub fn is_page_failure(&self) -> bool {
+        matches!(self, Self::ApiError { code, .. }
+            if matches!(code.as_str(), "protectedpage" | "cascadeprotected" | "missingtitle"))
+    }
+
+    /// The wiki may have saved the edit although this error came back.
+    pub fn is_edit_outcome_unknown(&self) -> bool {
+        match self {
+            Self::Http { .. }
+            | Self::ServiceUnavailable
+            | Self::Deserialize(_)
+            | Self::Network(_)
+            | Self::Timeout(_) => true,
+            Self::ApiError { code, .. } => code.starts_with("internal_api_error"),
+            _ => false,
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -90,5 +115,23 @@ mod tests {
         );
         assert!(!MwApiError::ServiceUnavailable.is_server_delay());
         assert!(!MwApiError::BadToken.is_server_delay());
+    }
+
+    #[test]
+    fn test_account_failures() {
+        for (code, expected) in [
+            ("assertuserfailed", true),
+            ("blocked", true),
+            ("autoblocked", true),
+            ("readonly", true),
+            ("protectedpage", false),
+            ("missingtitle", false),
+        ] {
+            let error = MwApiError::ApiError {
+                code: code.to_string(),
+                info: String::new(),
+            };
+            assert_eq!(error.is_account_failure(), expected, "{code}");
+        }
     }
 }

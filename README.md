@@ -129,7 +129,7 @@ real work. The following do not work yet:
 
 - `run` and `bot` sign in with the password saved by `login` and open the pages
   you list, but do not load rules from a file. They also cannot read page text
-  from MediaWiki's default response format, so they report no changes.
+  from MediaWiki's default response format, so they skip every page.
 - `export-log` writes an export with no events.
 - `list --source watchlist` queries the watchlist without signing in, so it
   fails.
@@ -184,9 +184,28 @@ throttle_policy = { min_edit_interval = 12, maxlag = 5, max_retries = 3, backoff
 ```
 
 `run` and `bot` also need `--pages`, a text file with one page title per line.
-They stop before signing in if the file is missing or has no titles. `bot` does
-not edit pages outside the article namespace. A `bot --checkpoint` file works
-only for the same wiki, and a dry run needs its own file.
+They stop before signing in if the file is missing or has no titles. A
+`bot --checkpoint` file works only for the same wiki, and a dry run needs its own
+file.
+
+Both commands edit articles only. They skip pages with `{{nobots}}`, and pages
+with a `{{bots}}` template that excludes the signed-in account, `AWB` or
+`AWB-RS`. They never create pages. If someone else changes the same text in the
+meantime, the wiki refuses the edit; changes to other parts of the page are
+merged. `bot` and `run --batch` save without asking, so they have more limits:
+
+| Limit | Option |
+| --- | --- |
+| Stop after 25 edits per run, also when resumed | `--max-edits N` |
+| Skip changes that add and remove more than 500 bytes in total | `--allow-large-changes` |
+| Stop when the account has new talk page messages, checked at most once a minute | `--ignore-talk-messages` |
+
+They also stop when the wiki refuses three edits in a row, not counting
+protected or deleted pages. In languages written without spaces, a small fix
+counts as a change of the whole sentence or paragraph.
+
+Get the permission that your wiki requires for automated edits first. These
+commands do not check it.
 
 ```bash
 awb-rs run --wiki https://en.wikipedia.org/w/api.php --profile bot.toml \

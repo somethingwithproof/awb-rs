@@ -13,7 +13,7 @@ use awb_domain::types::*;
 use awb_engine::diff_engine;
 use awb_engine::general_fixes::FixRegistry;
 use awb_engine::transform::TransformEngine;
-use awb_mw_api::client::{EditRequest, MediaWikiClient, ReqwestMwClient};
+use awb_mw_api::client::{edit_timestamp, EditRequest, MediaWikiClient, ReqwestMwClient};
 use parking_lot::Mutex;
 use secrecy::SecretString;
 use std::collections::HashMap;
@@ -334,8 +334,9 @@ pub fn save_page(
         summary,
         minor: true,
         bot: true,
-        base_timestamp: page.timestamp.to_rfc3339(),
-        start_timestamp: chrono::Utc::now().to_rfc3339(),
+        base_revision: page.revision,
+        base_timestamp: edit_timestamp(page.timestamp),
+        start_timestamp: edit_timestamp(chrono::Utc::now()),
         section: None,
     };
 

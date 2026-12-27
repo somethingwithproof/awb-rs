@@ -8,7 +8,7 @@
 //! the bot is denied.
 //!
 //! Supported templates:
-//! - `{{nobots}}` — deny all bots
+//! - `{{nobots}}` — deny all bots, with any parameters
 //! - `{{bots}}` — allow all bots (default)
 //! - `{{bots|deny=all}}` — deny all bots
 //! - `{{bots|allow=all}}` — allow all bots
@@ -16,7 +16,8 @@
 //! - `{{bots|allow=BotA,BotB}}` — allow only these bots
 //! - `{{bots|optout=Category}}` — bot-specific opt-out (treated as deny for safety)
 //!
-//! All matching is case-insensitive and whitespace-tolerant.
+//! `deny` also matches the names of this tool. All matching is case-insensitive and
+//! whitespace-tolerant, and treats `_` as a space.
 
 use std::sync::OnceLock;
 
@@ -35,6 +36,21 @@ impl BotPolicyResult {
     }
 }
 
+/// Names of this tool. A page can deny a tool instead of an account, and
+/// AutoWikiBrowser follows `{{bots|deny=AWB}}`.
+const TOOL_NAMES: [&str; 2] = ["AWB", "AWB-RS"];
+
+/// The form in which names are compared: `User:Example_bot` is `example bot`.
+fn normalize_name(name: &str) -> String {
+    let name = name.replace('_', " ").to_lowercase();
+    let name = name.trim();
+    name.strip_prefix("user:")
+        .unwrap_or(name)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Check whether `bot_name` is allowed to edit wikitext according to
 /// {{nobots}} and {{bots}} templates.
 ///
@@ -43,6 +59,19 @@ impl BotPolicyResult {
 /// Returns `Denied` if any exclusion template blocks this bot.
 /// Fails closed on ambiguous or unparseable templates.
 pub fn check_bot_allowed(wikitext: &str, bot_name: &str) -> BotPolicyResult {
+    // The wiki drops comments, which can stand inside a template.
+    static COMMENT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let comment_re =
+        COMMENT_RE.get_or_init(|| regex::Regex::new(r"(?s)<!--.*?-->").expect("known-valid regex"));
+    let without_comments = comment_re.replace_all(wikitext, "");
+
+    match check_text(wikitext, bot_name) {
+        BotPolicyResult::Allowed => check_text(&without_comments, bot_name),
+        denied => denied,
+    }
+}
+
+fn check_text(wikitext: &str, bot_name: &str) -> BotPolicyResult {
     // Quick check: if no braces present at all, allow
     if !wikitext.contains("{{") {
         return BotPolicyResult::Allowed;
@@ -50,8 +79,10 @@ pub fn check_bot_allowed(wikitext: &str, bot_name: &str) -> BotPolicyResult {
 
     // Check {{nobots}} — deny all
     static NOBOTS_RE: OnceLock<regex::Regex> = OnceLock::new();
-    let nobots_re = NOBOTS_RE
-        .get_or_init(|| regex::Regex::new(r"(?i)\{\{\s*nobots\s*\}\}").expect("known-valid regex"));
+    let nobots_re = NOBOTS_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\{\{\s*(?:template\s*:)?\s*nobots\s*[|}]")
+            .expect("known-valid regex")
+    });
     if nobots_re.is_match(wikitext) {
         return BotPolicyResult::Denied {
             reason: "{{nobots}} present".to_string(),
@@ -79,10 +110,12 @@ pub fn check_bot_allowed(wikitext: &str, bot_name: &str) -> BotPolicyResult {
     // 3. Malformed templates fail open (bot processes page), which is safe since Wikipedia
     //    editors can fix the template syntax, and we err on the side of processing
     let bots_re = BOTS_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\{\{\s*bots\s*\|([^}]*)\}\}").expect("known-valid regex")
+        regex::Regex::new(r"(?i)\{\{\s*(?:template\s*:)?\s*bots\s*\|([^}]*)\}\}")
+            .expect("known-valid regex")
     });
 
-    let bot_lower = bot_name.to_ascii_lowercase();
+    let account = normalize_name(bot_name);
+    let is_tool = |name: &str| TOOL_NAMES.iter().any(|tool| normalize_name(tool) == name);
 
     for caps in bots_re.captures_iter(wikitext) {
         let params = &caps[1];
@@ -113,10 +146,10 @@ pub fn check_bot_allowed(wikitext: &str, bot_name: &str) -> BotPolicyResult {
                             }
                         } else {
                             // Comma-separated list of bot names
-                            let denied: Vec<&str> = value.split(',').map(|s| s.trim()).collect();
-                            if denied
-                                .iter()
-                                .any(|name| name.eq_ignore_ascii_case(&bot_lower))
+                            if value
+                                .split(',')
+                                .map(normalize_name)
+                                .any(|name| name == account || name == "all" || is_tool(&name))
                             {
                                 return BotPolicyResult::Denied {
                                     reason: format!("{{{{bots|deny={}}}}}", value),
@@ -135,10 +168,10 @@ pub fn check_bot_allowed(wikitext: &str, bot_name: &str) -> BotPolicyResult {
                             };
                         } else {
                             // Only listed bots are allowed
-                            let allowed: Vec<&str> = value.split(',').map(|s| s.trim()).collect();
-                            if !allowed
-                                .iter()
-                                .any(|name| name.eq_ignore_ascii_case(&bot_lower))
+                            if !value
+                                .split(',')
+                                .map(normalize_name)
+                                .any(|name| name == account)
                             {
                                 return BotPolicyResult::Denied {
                                     reason: format!(
@@ -267,6 +300,34 @@ mod tests {
     fn test_bots_with_whitespace() {
         let result = check_bot_allowed("{{ bots | deny = MyBot , OtherBot }}", "MyBot");
         assert!(matches!(result, BotPolicyResult::Denied { .. }));
+    }
+
+    #[test]
+    fn test_other_ways_to_exclude_a_bot() {
+        for text in [
+            "{{nobots|reason=x}}",
+            "{{nobots<!-- x -->}}",
+            "{{bots|deny=Élan bot<!-- reason -->}}",
+            "<!-- {{nobots}} -->",
+            "{{Template:nobots}}",
+            "{{Template:bots|deny=all}}",
+            "{{bots|deny=Élan_bot}}",
+            "{{bots|deny=élan bot}}",
+            "{{bots|deny=User:Élan bot}}",
+            "{{bots|deny=Other bot,all}}",
+            "{{bots|deny=AWB}}",
+            "{{bots|deny=awb-rs}}",
+            "{{bots|allow=AWB}}",
+        ] {
+            assert!(!check_bot_allowed(text, "Élan bot").is_allowed(), "{text}");
+        }
+        for text in [
+            "{{nobotsomething}}",
+            "{{bots|deny=Other_bot}}",
+            "{{bots|allow=User:Élan_bot}}",
+        ] {
+            assert!(check_bot_allowed(text, "Élan bot").is_allowed(), "{text}");
+        }
     }
 
     #[test]
