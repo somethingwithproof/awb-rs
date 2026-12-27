@@ -81,6 +81,12 @@ impl Checkpoint {
 
         // fsync parent directory to ensure directory entry is durable
         if let Some(parent) = path.parent() {
+            // A plain file name has an empty parent.
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
             let dir = std::fs::File::open(parent)?;
             dir.sync_all()?;
         }
@@ -233,5 +239,17 @@ mod tests {
         assert_eq!(loaded.completed_pages.len(), 3);
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Checkpoint::save opens parent directory which fails on Windows"
+    )]
+    fn test_save_accepts_a_plain_file_name() {
+        let name = format!("awb-checkpoint-test-{}.json", std::process::id());
+        let saved = Checkpoint::new().save(Path::new(&name));
+        let _ = std::fs::remove_file(&name);
+        saved.expect("saved in the current directory");
     }
 }

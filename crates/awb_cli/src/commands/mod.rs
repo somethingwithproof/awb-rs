@@ -84,8 +84,13 @@ pub(crate) fn save_login(
         password: password.to_string(),
     })?;
     cred_store.set_password(&login_entry(auth_profile), &saved)?;
-    // Earlier versions saved the password here, without its wiki.
-    let _ = cred_store.delete_password(auth_profile);
+    // Earlier versions saved the password here, without its wiki. Leave the entry
+    // alone if it is the login of another profile, such as "x" for "x_login".
+    if let Ok(old) = cred_store.get_password(auth_profile)
+        && serde_json::from_str::<SavedLogin>(&old).is_err()
+    {
+        let _ = cred_store.delete_password(auth_profile);
+    }
     Ok(())
 }
 
@@ -466,6 +471,9 @@ mod tests {
         let password = format!("marker-{}", std::process::id());
         save_login(&store, "default", &saved_for, "TestBot@bot", &password).expect("save login");
         assert!(store.get_password("default").is_err(), "old entry removed");
+
+        save_login(&store, "default_login", &other, "Other@bot", &password).expect("save login");
+        load_login(&store, "default", &saved_for, "TestBot@bot", cat).expect("still saved");
 
         // Another profile file can use the same profile name for another wiki.
         let profile_path = tmp.path().join("other.toml");
