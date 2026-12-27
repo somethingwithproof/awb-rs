@@ -703,7 +703,7 @@ mod tests {
         let handle = create_session(
             "https://en.wikipedia.org/w/api.php".to_string(),
             "user".to_string(),
-            "pass".to_string(),
+            std::process::id().to_string(),
         )
         .unwrap();
         // The form that the macOS app sends.
