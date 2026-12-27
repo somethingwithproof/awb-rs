@@ -154,8 +154,8 @@ pub unsafe extern "C" fn get_page(handle: SessionHandle, title: *const c_char) -
     }
 }
 
-/// Saves a page with the specified content and summary. The base revision and timestamp
-/// are those of the page whose text was edited.
+/// Saves a page with the specified content and summary. The base revision is that
+/// of the page whose text was edited.
 ///
 /// # Safety
 /// Caller must ensure all string parameters are valid UTF-8.
@@ -166,9 +166,8 @@ pub unsafe extern "C" fn save_page(
     content: *const c_char,
     summary: *const c_char,
     base_revision: u64,
-    base_timestamp: *const c_char,
 ) -> i32 {
-    if title.is_null() || content.is_null() || summary.is_null() || base_timestamp.is_null() {
+    if title.is_null() || content.is_null() || summary.is_null() {
         return -1;
     }
 
@@ -187,19 +186,7 @@ pub unsafe extern "C" fn save_page(
         Err(_) => return -1,
     };
 
-    let base_timestamp_str = match CStr::from_ptr(base_timestamp).to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return -1,
-    };
-
-    match ffi_save_page(
-        handle,
-        title_str,
-        content_str,
-        summary_str,
-        base_revision,
-        base_timestamp_str,
-    ) {
+    match ffi_save_page(handle, title_str, content_str, summary_str, base_revision) {
         Ok(_) => 0,
         Err(_) => -1,
     }
@@ -357,25 +344,16 @@ mod tests {
         (wiki, handle)
     }
 
-    fn save(handle: SessionHandle, base_timestamp: *const c_char) -> i32 {
-        let (title, content, summary) = (c("Page"), c("new text"), c("summary"));
-        unsafe {
-            save_page(
-                handle,
-                title.as_ptr(),
-                content.as_ptr(),
-                summary.as_ptr(),
-                5,
-                base_timestamp,
-            )
-        }
+    fn save(handle: SessionHandle, content: *const c_char) -> i32 {
+        let (title, summary) = (c("Page"), c("summary"));
+        unsafe { save_page(handle, title.as_ptr(), content, summary.as_ptr(), 5) }
     }
 
     #[test]
     fn test_save_page_sends_the_revision_that_was_opened() {
         let (wiki, handle) = sign_in(json!({"edit": {"result": "Success", "newrevid": 9}}));
 
-        assert_eq!(save(handle, c("2026-01-02T03:04:05+00:00").as_ptr()), 0);
+        assert_eq!(save(handle, c("new text").as_ptr()), 0);
 
         let requests = TOKIO_RUNTIME
             .block_on(wiki.received_requests())
@@ -386,10 +364,8 @@ mod tests {
             .all(|r| !r.url.query().unwrap_or_default().contains("titles=")));
         let edit = String::from_utf8(requests.last().unwrap().body.clone()).unwrap();
         assert!(edit.contains("baserevid=5"), "{edit}");
-        assert!(
-            edit.contains("basetimestamp=2026-01-02T03%3A04%3A05Z"),
-            "{edit}"
-        );
+        // With it, the wiki ignores conflicts with the same account.
+        assert!(!edit.contains("basetimestamp"), "{edit}");
     }
 
     #[test]
@@ -402,12 +378,11 @@ mod tests {
             "new text".to_string(),
             "summary".to_string(),
             5,
-            "2026-01-02T03:04:05+00:00".to_string(),
         )
         .unwrap_err();
 
-        assert!(matches!(&error, FfiError::NetworkError(m) if m.contains("Somebody else")));
-        assert_eq!(save(handle, c("not a date").as_ptr()), -1);
+        assert!(matches!(&error, FfiError::NetworkError(m) if m.contains("has changed")));
+        assert_eq!(save(handle, c("new text").as_ptr()), -1);
         assert_eq!(save(handle, c"\xff".as_ptr()), -1);
         assert_eq!(save(handle, std::ptr::null()), -1);
     }

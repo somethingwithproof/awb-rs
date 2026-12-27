@@ -976,15 +976,14 @@ public func login(handle: SessionHandle)throws   {try rustCallWithError(FfiConve
     )
 }
 }
-public func savePage(handle: SessionHandle, title: String, content: String, summary: String, baseRevision: UInt64, baseTimestamp: String)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+public func savePage(handle: SessionHandle, title: String, content: String, summary: String, baseRevision: UInt64)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
     uniffi_awb_ffi_fn_func_save_page(
         FfiConverterTypeSessionHandle_lower(handle),
         FfiConverterString.lower(title),
         FfiConverterString.lower(content),
         FfiConverterString.lower(summary),
-        FfiConverterUInt64.lower(baseRevision),
-        FfiConverterString.lower(baseTimestamp),uniffiCallStatus
+        FfiConverterUInt64.lower(baseRevision),uniffiCallStatus
     )
 }
 }
@@ -1025,7 +1024,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_awb_ffi_checksum_func_login() != 14095) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_awb_ffi_checksum_func_save_page() != 10754) {
+    if (uniffi_awb_ffi_checksum_func_save_page() != 19911) {
         return InitializationResult.apiChecksumMismatch
     }
 

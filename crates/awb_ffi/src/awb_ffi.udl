@@ -12,7 +12,7 @@ namespace awb_ffi {
   [Throws=FfiError]
   TransformResult apply_rules(SessionHandle handle, string content, string rules_json);
   [Throws=FfiError]
-  void save_page(SessionHandle handle, string title, string content, string summary, u64 base_revision, string base_timestamp);
+  void save_page(SessionHandle handle, string title, string content, string summary, u64 base_revision);
   string compute_diff(string old_text, string new_text);
 };
 

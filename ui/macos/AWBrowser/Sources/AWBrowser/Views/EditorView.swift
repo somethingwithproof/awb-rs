@@ -111,7 +111,8 @@ struct EditorView: View {
                         savePage()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(page == nil || isLoading || modifiedText == originalText || editSummary.isEmpty)
+                    // Without the old text, a save would replace the whole page.
+                    .disabled(originalText.isEmpty || isLoading || modifiedText == originalText || editSummary.isEmpty)
                     .keyboardShortcut(.return, modifiers: .command)
                 }
             }
@@ -152,15 +153,20 @@ struct EditorView: View {
     }
 
     private func applyRules() {
+        let (text, revision) = (originalText, page?.revision)
         isLoading = true
         Task {
             do {
-                let result = try await sessionViewModel.applyRules(content: originalText)
+                let result = try await sessionViewModel.applyRules(content: text)
+                guard page?.revision == revision else {
+                    isLoading = false
+                    return
+                }
                 modifiedText = result.newWikitext
                 editSummary = result.summary
                 diffHtml = result.diffHtml
             } catch {
-                print("Error applying rules: \(error)")
+                errorMessage = "The rules were not applied: \(error)"
             }
             isLoading = false
         }
@@ -168,17 +174,18 @@ struct EditorView: View {
 
     private func savePage() {
         guard let page else { return }
-        let listedTitle = pageTitle
+        let (listedTitle, text, summary) = (pageTitle, modifiedText, editSummary)
         isLoading = true
         Task {
             do {
                 try await sessionViewModel.savePage(
                     page,
-                    content: modifiedText,
-                    summary: editSummary
+                    content: text,
+                    summary: summary
                 )
                 sessionViewModel.markPageAsProcessed(listedTitle)
-                // Move to next page
+                // The next save must start from the text that is on the wiki now.
+                await loadPage()
             } catch {
                 errorMessage = "The page was not saved: \(error)"
             }

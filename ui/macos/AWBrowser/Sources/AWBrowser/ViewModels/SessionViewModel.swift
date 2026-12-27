@@ -69,7 +69,7 @@ class SessionViewModel: ObservableObject {
         return try AWBrowser.getPage(handle: handle, title: title)
     }
 
-    func applyRules(content: String, rulesJson: String = "{\"enabled_rules\":[]}") async throws -> TransformResult {
+    func applyRules(content: String, rulesJson: String = "{\"rules\":[]}") async throws -> TransformResult {
         guard let handle = sessionHandle else {
             throw SessionError.notLoggedIn
         }
@@ -88,8 +88,7 @@ class SessionViewModel: ObservableObject {
             title: page.title,
             content: content,
             summary: summary,
-            baseRevision: page.revision,
-            baseTimestamp: page.timestamp
+            baseRevision: page.revision
         )
         savedCount += 1
     }
