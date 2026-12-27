@@ -2,6 +2,9 @@
 
 **[English](../../../README.md)**
 
+> [!WARNING]
+> This translation describes an older version, and some of its commands do not exist. Follow the [English README](../../../README.md).
+
 [![CI](https://github.com/somethingwithproof/awb-rs/workflows/CI/badge.svg)](https://github.com/somethingwithproof/awb-rs/actions)
 [![Release](https://img.shields.io/github/v/release/somethingwithproof/awb-rs)](https://github.com/somethingwithproof/awb-rs/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)

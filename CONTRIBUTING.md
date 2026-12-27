@@ -29,9 +29,6 @@ Be respectful, constructive, and collaborative. We aim to maintain a welcoming e
 
    # Linter
    rustup component add clippy
-
-   # WASM target (for plugin development)
-   rustup target add wasm32-wasi
    ```
 
 4. **Verify installation**:
@@ -40,38 +37,16 @@ Be respectful, constructive, and collaborative. We aim to maintain a welcoming e
    cargo test --workspace
    ```
 
+The workspace includes the Linux app, so it needs the GTK packages that the README lists.
+
 ### Project Structure
 
-```
-awb-rs/
-├── awb-core/           # Core types, traits, and business logic
-├── awb-api/            # MediaWiki API client implementation
-├── awb-cli/            # Command-line interface and argument parsing
-├── awb-rules/          # Rule engine and TOML parser
-├── awb-lua-plugin/     # Lua plugin runtime (mlua)
-├── awb-wasm-plugin/    # WebAssembly plugin runtime (wasmtime)
-├── awb-security/       # Sandboxing and resource limits
-├── awb-db/             # Database and state persistence (sled)
-├── awb-ui/             # Terminal UI components (ratatui)
-├── awb-fixtures/       # Test fixtures and mock data
-└── awb-integration/    # End-to-end integration tests
-```
+The README lists the crates under **Architecture**.
 
-### Architecture Overview
-
-**Core Abstractions:**
-- `WikiClient` trait (awb-api): HTTP client interface for MediaWiki APIs
-- `RuleEngine` (awb-rules): Applies transformation rules to page content
-- `PluginRuntime` (awb-lua-plugin, awb-wasm-plugin): Executes user-provided code
-- `SecurityContext` (awb-security): Enforces sandboxing and resource limits
-
-**Data Flow:**
-1. CLI parses arguments → Creates configuration
-2. Core initializes WikiClient and RuleEngine
-3. Pages are fetched via WikiClient
-4. Rules/plugins transform content
-5. Changes are validated and applied
-6. State is persisted to database
+1. `awb_cli` parses the arguments and loads the rules file.
+2. `awb_mw_api` signs in and reads the page. `MediaWikiClient` is the trait to mock.
+3. `awb_engine` hides protected text, applies the rules and builds an `EditPlan`.
+4. `awb_cli` or `awb_bot` checks the limits and saves the page.
 
 ## Development Workflow
 
@@ -112,17 +87,17 @@ cargo test --workspace
 RUST_LOG=debug cargo test --workspace -- --nocapture
 
 # Run specific crate tests
-cargo test -p awb-core
+cargo test -p awb_engine
 
-# Run integration tests only
-cargo test -p awb-integration
+# Run one integration test
+cargo test -p awb_bot --test bot_integration
 ```
 
 **Test Coverage Guidelines:**
 - Unit tests: Test individual functions in `#[cfg(test)]` modules
 - Integration tests: Test crate public APIs in `tests/` directory
-- Fixtures: Use `awb-fixtures` for shared test data
-- Mock APIs: Use `wiremock` for HTTP mocking (see awb-api tests)
+- Mock APIs: Use `wiremock` for HTTP mocking (see the `awb_mw_api` tests)
+- Real edits: Use a throwaway MediaWiki, never a public wiki
 
 **Required Test Cases:**
 - Happy path (expected input/output)
@@ -218,22 +193,22 @@ cargo test -p awb-integration
 
 ## Crate-Specific Guidelines
 
-### awb-api
+### awb_mw_api
 - Mock all HTTP calls in tests using `wiremock`
 - Add integration tests for new API endpoints
 - Follow MediaWiki API conventions
 
-### awb-rules
+### awb_engine
 - Test rules with edge cases (empty pages, Unicode)
-- Document rule syntax in `rules.md`
+- Describe new rule options in the README
 - Benchmark performance for regex-heavy rules
 
-### awb-lua-plugin / awb-wasm-plugin
+### awb_plugins
 - Test sandboxing with malicious code samples
 - Verify resource limits (CPU, memory) are enforced
 - Check error messages are user-friendly
 
-### awb-security
+### awb_security
 - Security-related changes require extra scrutiny
 - Add tests for bypass attempts
 - Document security assumptions
@@ -246,9 +221,11 @@ cargo test -p awb-integration
    `ui/windows/AWBrowser/AWBrowser.csproj` and in the install command of the README.
    Run `cargo update --workspace` to update `Cargo.lock`.
 2. Merge it, and wait until every check on `main` passes.
-3. Create the release from that commit, with `--prerelease` for a beta:
-   `gh release create v0.2.0 --target COMMIT --title v0.2.0 --notes-file notes.md`
-4. Run the install command of the README and check `awb-rs --version`.
+3. Write what changed for users, and the known limits, in a file `notes.md` outside the
+   repository.
+4. Create the release from that commit, with `--prerelease` for a beta:
+   `gh release create v0.2.0 --target COMMIT --title v0.2.0 --notes-file PATH/notes.md`
+5. Run the install command of the README and check `awb-rs --version`.
 
 Releases contain source code only. Nothing is published to crates.io.
 
@@ -256,7 +233,7 @@ Releases contain source code only. Nothing is published to crates.io.
 
 - **Questions**: Open a GitHub Discussion
 - **Bugs**: Open an issue with reproduction steps
-- **Security Issues**: Email maintainers directly (see SECURITY.md)
+- **Security Issues**: Report them privately, as [SECURITY.md](SECURITY.md) says
 
 ## License
 

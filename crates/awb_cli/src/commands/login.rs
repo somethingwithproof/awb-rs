@@ -17,10 +17,22 @@ fn print_login_header(wiki: &Url, username: &str, profile: &str, cat: &Catalog) 
     super::emit_stdout_line("");
 }
 
+/// The main password of an account works too, but must not be saved for a bot.
+fn require_bot_password_name(username: &str) -> Result<()> {
+    match username.split_once('@') {
+        Some((account, name)) if !account.is_empty() && !name.is_empty() => Ok(()),
+        _ => anyhow::bail!(
+            "{username:?} is not the name of a bot password, such as MyBot@awb. \
+             Create one at Special:BotPasswords. Do not use your main password."
+        ),
+    }
+}
+
 pub async fn run(wiki: Url, username: String, profile: String, locale: Locale) -> Result<()> {
     let cat = locale.catalog();
     print_login_header(&wiki, &username, &profile, cat);
     awb_mw_api::auth::require_https(&wiki)?;
+    require_bot_password_name(&username)?;
 
     // Prompt for password
     let password = Password::new()
@@ -61,6 +73,14 @@ pub async fn run(wiki: Url, username: String, profile: String, locale: Locale) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_require_bot_password_name() {
+        assert!(require_bot_password_name("My Bot@awb").is_ok());
+        for name in ["", "MyBot", "@awb", "MyBot@"] {
+            assert!(require_bot_password_name(name).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn test_print_login_header() {
