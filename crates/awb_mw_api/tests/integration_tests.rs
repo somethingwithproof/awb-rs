@@ -704,3 +704,23 @@ async fn test_malformed_retry_after_uses_the_default() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn test_oauth2_token_request_does_not_follow_redirects() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/elsewhere"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let config = OAuth2Config {
+        client_id: "client".to_string(),
+        client_secret: String::new().into(),
+        redirect_uri: "http://localhost:8080/callback".to_string(),
+        token_endpoint: format!("{}/token", server.uri()),
+        auth_endpoint: format!("{}/authorize", server.uri()),
+    };
+    oauth2_refresh_token(&config, "refresh")
+        .await
+        .expect_err("a redirect is not a token");
+}

@@ -48,7 +48,16 @@ fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<
         // Only overflow can fail, and that must not look like a missing header.
         return Some(value.parse().unwrap_or(u64::MAX));
     }
-    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    // RFC 9110 also requires accepting the two obsolete date formats.
+    let date = chrono::DateTime::parse_from_rfc2822(value)
+        .map(|d| d.to_utc())
+        .ok()
+        .or_else(|| {
+            ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+                .iter()
+                .find_map(|f| chrono::NaiveDateTime::parse_from_str(value, f).ok())
+                .map(|d| d.and_utc())
+        })?;
     let millis = date.signed_duration_since(now).num_milliseconds();
     Some(u64::try_from(millis).map_or(0, |ms| ms.div_ceil(1000)))
 }
@@ -679,6 +688,8 @@ mod tests {
             ("99999999999999999999999999", Some(u64::MAX)),
             ("Thu, 01 Jan 2026 00:05:00 GMT", Some(300)),
             ("Wed, 31 Dec 2025 23:00:00 GMT", Some(0)),
+            ("Thursday, 01-Jan-26 00:05:00 GMT", Some(300)),
+            ("Thu Jan  1 00:05:00 2026", Some(300)),
             ("", None),
             ("-5", None),
             ("1.5", None),

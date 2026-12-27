@@ -72,6 +72,15 @@ pub(crate) async fn connect_authenticated_client(
         .load_profile(auth_profile)
         .context(cat.err_load_profile)?;
 
+    // The password is saved per profile, not per wiki, so only send it to the
+    // wiki the profile names.
+    if profile.api_url != *wiki {
+        anyhow::bail!(
+            "--wiki {wiki} does not match api_url {} in the profile",
+            profile.api_url
+        );
+    }
+
     // Get credentials
     let password = cred_store
         .get_password(auth_profile)
@@ -153,6 +162,7 @@ pub(crate) mod test_support {
         pub(crate) fail_login: bool,
         pub(crate) fail_csrf: bool,
         pub(crate) fail_edit: bool,
+        pub(crate) asks_for_long_delay: bool,
     }
 
     impl MockMwClient {
@@ -162,6 +172,7 @@ pub(crate) mod test_support {
                 fail_login: false,
                 fail_csrf: false,
                 fail_edit: false,
+                asks_for_long_delay: false,
             }
         }
 
@@ -216,6 +227,12 @@ pub(crate) mod test_support {
         }
 
         async fn get_page(&self, title: &Title) -> Result<PageContent, MwApiError> {
+            if self.asks_for_long_delay {
+                return Err(MwApiError::RetryAfterTooLong {
+                    cause: Box::new(MwApiError::RateLimited { retry_after: 3600 }),
+                    limit: 300,
+                });
+            }
             self.pages
                 .get(&title.display)
                 .cloned()
@@ -351,6 +368,26 @@ mod tests {
             .err()
             .expect("login cannot succeed without a server");
         assert!(err.to_string().contains(cat.err_login_failed), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_connect_authenticated_client_refuses_another_wiki() {
+        let tmp = test_support::TestTempDir::new("connect-mismatch");
+        let cat = Locale::En.catalog();
+        let profile_path = tmp.path().join("config.toml");
+        let profile_wiki = Url::parse("http://127.0.0.1:9/w/api.php").unwrap();
+        test_support::write_test_profile(&profile_path, "default", &profile_wiki);
+        let store = InMemoryCredentialStore::new();
+        store
+            .set_password("default", &test_support::dummy_credential())
+            .expect("save password");
+
+        let other = Url::parse("http://127.0.0.2:9/w/api.php").unwrap();
+        let err = connect_authenticated_client(&other, &profile_path, "default", &store, cat)
+            .await
+            .err()
+            .expect("must refuse to send the password");
+        assert!(err.to_string().contains("does not match"), "{err:#}");
     }
 
     #[tokio::test]

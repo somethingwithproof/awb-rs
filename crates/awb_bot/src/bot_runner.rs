@@ -23,6 +23,11 @@ pub enum BotError {
     #[error("API error: {0}")]
     ApiError(String),
 
+    /// The server asked for a longer pause than the client waits out, so no
+    /// further requests may be made.
+    #[error("Stopping: {0}")]
+    ServerDelayTooLong(String),
+
     #[error("Engine error: {0}")]
     EngineError(String),
 
@@ -79,6 +84,14 @@ impl<C: MediaWikiClient> BotRunner<C> {
     fn redact_error_message(&self, message: &str) -> String {
         let secret_refs: Vec<&str> = self.secrets.iter().map(|s| s.as_str()).collect();
         redact_secrets(message, &secret_refs)
+    }
+
+    fn api_error(&self, error: MwApiError) -> BotError {
+        let message = self.redact_error_message(&error.to_string());
+        match error {
+            MwApiError::RetryAfterTooLong { .. } => BotError::ServerDelayTooLong(message),
+            _ => BotError::ApiError(message),
+        }
     }
 
     /// Create a bot runner with existing checkpoint
@@ -162,6 +175,12 @@ impl<C: MediaWikiClient> BotRunner<C> {
                     };
                     self.checkpoint
                         .record_page(page_title.clone(), edited, skipped, errored);
+                }
+                Err(e @ BotError::ServerDelayTooLong(_)) => {
+                    // The page stays unrecorded so a resumed run picks it up.
+                    self.persist_checkpoint().await;
+                    self.report.finalize(false, Some(e.to_string()));
+                    return Err(e);
                 }
                 Err(e) => {
                     let error_msg = e.to_string();
@@ -260,11 +279,11 @@ impl<C: MediaWikiClient> BotRunner<C> {
         let title = Title::new(parsed.namespace, &parsed.name);
 
         // Fetch page content
-        let page = self.client.get_page(&title).await.map_err(|e| {
-            let msg = e.to_string();
-            let redacted = self.redact_error_message(&msg);
-            BotError::ApiError(redacted)
-        })?;
+        let page = self
+            .client
+            .get_page(&title)
+            .await
+            .map_err(|e| self.api_error(e))?;
 
         // Check {{bots}}/{{nobots}} policy before transforming
         let policy_result =
@@ -357,11 +376,10 @@ impl<C: MediaWikiClient> BotRunner<C> {
                 // Fetch latest page content if this is a retry
                 let current_page = if attempt > 0 {
                     tracing::debug!("Retrying edit for {} (attempt {})", page_title, attempt + 1);
-                    self.client.get_page(&title).await.map_err(|e| {
-                        let msg = e.to_string();
-                        let redacted = self.redact_error_message(&msg);
-                        BotError::ApiError(redacted)
-                    })?
+                    self.client
+                        .get_page(&title)
+                        .await
+                        .map_err(|e| self.api_error(e))?
                 } else {
                     page.clone()
                 };
@@ -473,9 +491,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
                     }
                     Err(e) => {
                         // Other errors - fail immediately
-                        let msg = e.to_string();
-                        let redacted = self.redact_error_message(&msg);
-                        return Err(BotError::ApiError(redacted));
+                        return Err(self.api_error(e));
                     }
                 }
             }
@@ -579,12 +595,15 @@ mod tests {
     // Mock MediaWiki client for testing
     struct MockClient {
         pages: std::collections::HashMap<String, PageContent>,
+        /// Fail every fetch with a server delay too long to wait out.
+        asks_for_long_delay: bool,
     }
 
     impl MockClient {
         fn new() -> Self {
             Self {
                 pages: std::collections::HashMap::new(),
+                asks_for_long_delay: false,
             }
         }
 
@@ -627,6 +646,12 @@ mod tests {
         }
 
         async fn get_page(&self, title: &Title) -> Result<PageContent, MwApiError> {
+            if self.asks_for_long_delay {
+                return Err(MwApiError::RetryAfterTooLong {
+                    cause: Box::new(MwApiError::RateLimited { retry_after: 3600 }),
+                    limit: 300,
+                });
+            }
             self.pages
                 .get(&title.display)
                 .cloned()
@@ -671,6 +696,22 @@ mod tests {
         ) -> Result<Vec<String>, MwApiError> {
             Ok(vec![])
         }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_stops_on_excessive_server_delay() {
+        let mut client = MockClient::new();
+        client.asks_for_long_delay = true;
+        let engine = TransformEngine::new(&RuleSet::new(), FixRegistry::new(), HashSet::new())
+            .expect("engine");
+        let pages = vec!["Page1".to_string(), "Page2".to_string()];
+        let mut runner = BotRunner::new(BotConfig::default(), client, engine, pages);
+
+        let err = runner.run().await.unwrap_err();
+
+        assert!(err.to_string().contains("not retrying"), "{err}");
+        assert_eq!(runner.report.pages_processed, 0);
+        assert!(!runner.checkpoint.is_completed("Page1"));
     }
 
     #[tokio::test]
@@ -912,7 +953,7 @@ mod tests {
                 // Return error containing a secret
                 Err(MwApiError::ApiError {
                     code: "auth_error".to_string(),
-                    info: "Authentication failed with token=secret987654321".to_string(),
+                    info: "Authentication failed with token=secret987654321".to_string(), // gitleaks:allow (fake fixture for the redaction test)
                 })
             }
 

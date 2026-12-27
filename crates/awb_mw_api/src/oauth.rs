@@ -463,6 +463,8 @@ fn token_http_client() -> Result<reqwest::Client, MwApiError> {
     Ok(reqwest::Client::builder()
         .user_agent(concat!("AWB-RS/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(30))
+        // A redirect would resend the code and client secret elsewhere.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
 

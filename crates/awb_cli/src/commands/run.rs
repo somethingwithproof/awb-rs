@@ -6,6 +6,7 @@ use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
 use awb_domain::types::Title;
 use awb_engine::diff_engine::{compute_diff, to_unified};
 use awb_mw_api::client::{EditRequest, MediaWikiClient};
+use awb_mw_api::error::MwApiError;
 use awb_security::CredentialPort;
 use chrono::Utc;
 use console::style;
@@ -93,6 +94,8 @@ async fn run_workflow<C: MediaWikiClient>(
         // Fetch page
         let page = match client.get_page(title).await {
             Ok(p) => p,
+            // Going on to the next page would ask again sooner than allowed.
+            Err(e @ MwApiError::RetryAfterTooLong { .. }) => return Err(e.into()),
             Err(e) => {
                 pb.println(format!(
                     "  {} {}",
@@ -210,6 +213,7 @@ async fn run_workflow<C: MediaWikiClient>(
                     ));
                     saved_count += 1;
                 }
+                Err(e @ MwApiError::RetryAfterTooLong { .. }) => return Err(e.into()),
                 Err(e) => {
                     pb.println(format!(
                         "  {} {}",
@@ -334,6 +338,18 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains(cat.err_no_stored_creds));
+    }
+
+    #[tokio::test]
+    async fn test_run_workflow_stops_on_excessive_server_delay() {
+        let mut client = MockMwClient::new();
+        client.asks_for_long_delay = true;
+        let titles = vec![Title::new(Namespace::MAIN, "Page")];
+
+        let err = run_workflow(&client, true, false, &titles, Locale::En.catalog())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not retrying"), "{err}");
     }
 
     #[tokio::test]
