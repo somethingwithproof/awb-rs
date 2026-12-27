@@ -13,6 +13,7 @@ struct EditorView: View {
     @State private var modifiedText = ""
     @State private var editSummary = "AWB-RS automated edit"
     @State private var isLoading = false
+    @State private var reloadCount = 0
     @State private var diffHtml = ""
 
     var body: some View {
@@ -100,7 +101,7 @@ struct EditorView: View {
 
                     if page == nil {
                         Button("Reload") {
-                            Task { await loadPage() }
+                            reloadCount += 1
                         }
                         .disabled(isLoading)
                     }
@@ -126,7 +127,7 @@ struct EditorView: View {
             .padding()
             .background(Color(.windowBackgroundColor))
         }
-        .task(id: pageTitle) {
+        .task(id: [pageTitle, String(reloadCount)]) {
             await loadPage()
         }
         .alert(
@@ -192,7 +193,9 @@ struct EditorView: View {
                 )
                 sessionViewModel.markPageAsProcessed(listedTitle)
                 // The next save must start from the text that is on the wiki now.
-                await loadPage()
+                // Loading it also turns off isLoading.
+                reloadCount += 1
+                return
             } catch {
                 errorMessage = "The page was not saved: \(error)"
             }
