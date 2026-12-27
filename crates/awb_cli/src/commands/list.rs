@@ -6,6 +6,7 @@ use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
 use awb_domain::types::Title;
 use awb_mw_api::list_endpoints::{fetch_all_pages, fetch_user_contributions, fetch_watchlist};
 use console::style;
+use std::path::Path;
 use url::Url;
 
 use crate::ListSource;
@@ -30,7 +31,7 @@ pub async fn run(
         ListSource::Category => fetch_category_members(&wiki, &query, limit, cat).await?,
         ListSource::WhatLinksHere => fetch_what_links_here(&wiki, &query, limit, cat).await?,
         ListSource::Search => fetch_search_results(&wiki, &query, limit, cat).await?,
-        ListSource::File => fetch_from_file(&query, cat).await?,
+        ListSource::File => fetch_from_file(Path::new(&query), cat).await?,
         ListSource::Watchlist => fetch_watchlist_pages(&wiki, limit, cat).await?,
         ListSource::UserContribs => fetch_user_contribs(&wiki, &query, limit, cat).await?,
     };
@@ -164,7 +165,16 @@ async fn fetch_search_results(
     Ok(titles)
 }
 
-async fn fetch_from_file(file_path: &str, cat: &Catalog) -> Result<Vec<Title>> {
+/// Reads the pages that `run` and `bot` work on, and refuses an empty list.
+pub(super) async fn read_page_list(path: &Path, cat: &Catalog) -> Result<Vec<Title>> {
+    let titles = fetch_from_file(path, cat).await?;
+    if titles.is_empty() {
+        anyhow::bail!("No page titles in {}", path.display());
+    }
+    Ok(titles)
+}
+
+async fn fetch_from_file(file_path: &Path, cat: &Catalog) -> Result<Vec<Title>> {
     // Verify file exists and is a regular file (not a symlink)
     let metadata = tokio::fs::metadata(file_path)
         .await
@@ -261,7 +271,7 @@ mod tests {
         .await
         .expect("list from file with limit succeeds");
 
-        let titles = fetch_from_file(&list_file.display().to_string(), Locale::En.catalog())
+        let titles = fetch_from_file(&list_file, Locale::En.catalog())
             .await
             .expect("fetch_from_file returns parsed titles");
         assert_eq!(titles.len(), 4);

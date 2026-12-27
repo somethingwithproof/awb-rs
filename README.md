@@ -127,10 +127,9 @@ cargo fmt --all
 The command line is incomplete. `list`, `login` and `o-auth setup` do
 real work. The following do not work yet:
 
-- `run` and `bot` sign in with the password saved by `login`, but then use
-  fixed placeholder titles (`Test Page 1`, `Test Page 2`, ...) and do not load
-  rules from a file. They also cannot read page text from MediaWiki's default
-  response format, so they report no changes.
+- `run` and `bot` sign in with the password saved by `login` and open the pages
+  you list, but do not load rules from a file. They also cannot read page text
+  from MediaWiki's default response format, so they report no changes.
 - `export-log` writes an export with no events.
 - `list --source watchlist` queries the watchlist without signing in, so it
   fails.
@@ -181,8 +180,13 @@ auth_method = { type = "BotPassword", username = "MyBot@awb" }
 throttle_policy = { min_edit_interval = 12, maxlag = 5, max_retries = 3, backoff_base = 2 }
 ```
 
+`run` and `bot` also need `--pages`, a text file with one page title per line.
+They stop before signing in if the file is missing or has no titles. `bot` skips
+pages outside the article namespace.
+
 ```bash
-awb-rs run --wiki https://en.wikipedia.org/w/api.php --profile bot.toml --dry-run
+awb-rs run --wiki https://en.wikipedia.org/w/api.php --profile bot.toml \
+  --pages pages.txt --dry-run
 ```
 
 ### Listing pages

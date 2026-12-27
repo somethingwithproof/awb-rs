@@ -25,15 +25,27 @@ fn mode_label(batch: bool, dry_run: bool, cat: &Catalog) -> console::StyledObjec
     }
 }
 
-pub async fn run(
-    wiki: Url,
-    profile_path: PathBuf,
-    batch: bool,
-    dry_run: bool,
-    auth_profile: String,
-    cred_store: &dyn CredentialPort,
-    locale: Locale,
-) -> Result<()> {
+/// Arguments for the run command
+pub struct RunArgs {
+    pub wiki: Url,
+    pub profile_path: PathBuf,
+    pub pages_path: PathBuf,
+    pub batch: bool,
+    pub dry_run: bool,
+    pub auth_profile: String,
+    pub locale: Locale,
+}
+
+pub async fn run(args: RunArgs, cred_store: &dyn CredentialPort) -> Result<()> {
+    let RunArgs {
+        wiki,
+        profile_path,
+        pages_path,
+        batch,
+        dry_run,
+        auth_profile,
+        locale,
+    } = args;
     let cat = locale.catalog();
     super::emit_stdout_line(&format!("{}", style(cat.run_title).bold().cyan()));
     super::emit_stdout_line(&format!("{}: {}", cat.label_wiki, wiki));
@@ -49,16 +61,12 @@ pub async fn run(
     ));
     super::emit_stdout_line("");
 
+    // Before signing in, so that a bad list stops the run early.
+    let titles = super::list::read_page_list(&pages_path, cat).await?;
+
     let (client, _password) =
         super::connect_authenticated_client(&wiki, &profile_path, &auth_profile, cred_store, cat)
             .await?;
-
-    // For demo purposes, generate a simple page list
-    // In real usage, this would come from the profile configuration
-    let titles = vec![
-        Title::new(awb_domain::types::Namespace::MAIN, "Test Page 1"),
-        Title::new(awb_domain::types::Namespace::MAIN, "Test Page 2"),
-    ];
 
     run_workflow(&client, batch, dry_run, &titles, cat).await
 }
@@ -303,6 +311,8 @@ mod tests {
 
         let store = InMemoryCredentialStore::new();
         let missing = tmp.path().join("nonexistent.toml");
+        let pages = tmp.path().join("pages.txt");
+        std::fs::write(&pages, "Page\n").expect("write pages file");
         for (batch, dry_run, locale) in [
             (false, true, Locale::En),
             (true, false, Locale::De),
@@ -310,13 +320,16 @@ mod tests {
         ] {
             let cat = locale.catalog();
             let err = run(
-                wiki.clone(),
-                missing.clone(),
-                batch,
-                dry_run,
-                "default".to_string(),
+                RunArgs {
+                    wiki: wiki.clone(),
+                    profile_path: missing.clone(),
+                    pages_path: pages.clone(),
+                    batch,
+                    dry_run,
+                    auth_profile: "default".to_string(),
+                    locale,
+                },
                 &store,
-                locale,
             )
             .await
             .unwrap_err();
@@ -327,17 +340,38 @@ mod tests {
         write_test_profile(&valid, "bot-main", &wiki);
         let cat = Locale::Es.catalog();
         let err = run(
-            wiki,
-            valid,
-            false,
-            true,
-            "bot-main".to_string(),
+            RunArgs {
+                wiki: wiki.clone(),
+                profile_path: valid.clone(),
+                pages_path: pages.clone(),
+                batch: false,
+                dry_run: true,
+                auth_profile: "bot-main".to_string(),
+                locale: Locale::Es,
+            },
             &store,
-            Locale::Es,
         )
         .await
         .unwrap_err();
         assert!(err.to_string().contains(cat.err_no_stored_creds));
+
+        // A page list without titles is refused before the credentials are read.
+        std::fs::write(&pages, "\n  \n").expect("empty pages file");
+        let err = run(
+            RunArgs {
+                wiki,
+                profile_path: valid,
+                pages_path: pages,
+                batch: true,
+                dry_run: false,
+                auth_profile: "bot-main".to_string(),
+                locale: Locale::En,
+            },
+            &store,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("No page titles in"), "{err}");
     }
 
     #[tokio::test]

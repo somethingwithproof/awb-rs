@@ -18,6 +18,7 @@ use url::Url;
 pub struct BotRunArgs {
     pub wiki: Url,
     pub profile_path: PathBuf,
+    pub pages_path: PathBuf,
     pub max_edits: Option<u32>,
     pub dry_run: bool,
     pub checkpoint_path: Option<PathBuf>,
@@ -72,6 +73,13 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
     }
     super::emit_stdout_line("");
 
+    // Before signing in, so that a bad list stops the run early.
+    let pages: Vec<String> = super::list::read_page_list(&args.pages_path, cat)
+        .await?
+        .into_iter()
+        .map(|title| title.name)
+        .collect();
+
     let (client, password) = super::connect_authenticated_client(
         &args.wiki,
         &args.profile_path,
@@ -80,14 +88,6 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
         cat,
     )
     .await?;
-
-    // For demo purposes, generate a simple page list
-    // In real usage, this would come from the profile configuration or a list command
-    let pages = vec![
-        "Test Page 1".to_string(),
-        "Test Page 2".to_string(),
-        "Test Page 3".to_string(),
-    ];
 
     let report_path = PathBuf::from(format!(
         "bot-report-{}.json",
@@ -261,9 +261,12 @@ mod tests {
 
         let store = InMemoryCredentialStore::new();
         let missing = tmp.path().join("missing.toml");
+        let pages = tmp.path().join("pages.txt");
+        std::fs::write(&pages, "Page\n").expect("write pages file");
         let args = BotRunArgs {
             wiki: wiki.clone(),
             profile_path: missing,
+            pages_path: pages.clone(),
             max_edits: Some(5),
             dry_run: true,
             checkpoint_path: None,
@@ -282,8 +285,9 @@ mod tests {
         let valid = tmp.path().join("profiles.toml");
         write_test_profile(&valid, "bot-main", &wiki);
         let args = BotRunArgs {
-            wiki,
-            profile_path: valid,
+            wiki: wiki.clone(),
+            profile_path: valid.clone(),
+            pages_path: pages.clone(),
             max_edits: None,
             dry_run: false,
             checkpoint_path: None,
@@ -298,6 +302,24 @@ mod tests {
             err.to_string()
                 .contains(Locale::Fr.catalog().err_no_stored_creds)
         );
+
+        // A page list without titles is refused before the credentials are read.
+        std::fs::write(&pages, "\n  \n").expect("empty pages file");
+        let args = BotRunArgs {
+            wiki,
+            profile_path: valid,
+            pages_path: pages,
+            max_edits: None,
+            dry_run: false,
+            checkpoint_path: None,
+            auth_profile: "bot-main".to_string(),
+            skip_no_change: true,
+            skip_on_warning: true,
+            log_every_n: 5,
+            locale: Locale::En,
+        };
+        let err = run(args, &store).await.unwrap_err();
+        assert!(err.to_string().contains("No page titles in"), "{err}");
     }
 
     #[tokio::test]
@@ -320,6 +342,7 @@ mod tests {
         let args = BotRunArgs {
             wiki: wiki.clone(),
             profile_path: tmp.path().join("profiles.toml"),
+            pages_path: tmp.path().join("pages.txt"),
             max_edits: Some(5),
             dry_run: true,
             checkpoint_path: Some(ckpt_path.clone()),
