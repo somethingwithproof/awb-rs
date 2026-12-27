@@ -4,6 +4,8 @@
 import SwiftUI
 
 struct EditorView: View {
+    private static let defaultSummary = "AWB-RS automated edit"
+
     let pageTitle: String
     @EnvironmentObject var sessionViewModel: SessionViewModel
     /// The page whose text is shown, or nil while there is none.
@@ -11,7 +13,9 @@ struct EditorView: View {
     @State private var errorMessage: String?
     @State private var originalText = ""
     @State private var modifiedText = ""
-    @State private var editSummary = "AWB-RS automated edit"
+    @State private var editSummary = EditorView.defaultSummary
+    /// The summary that the rules wrote. It describes this text only.
+    @State private var ruleSummary: String?
     @State private var isLoading = false
     @State private var reloadCount = 0
     @State private var diffHtml = ""
@@ -93,6 +97,7 @@ struct EditorView: View {
 
                     Button("Revert") {
                         modifiedText = originalText
+                        resetRuleSummary()
                     }
                     .disabled(modifiedText == originalText)
 
@@ -119,7 +124,7 @@ struct EditorView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     // Without the old text, a save would replace the whole page.
-                    .disabled(originalText.isEmpty || isLoading || modifiedText == originalText || editSummary.isEmpty)
+                    .disabled(originalText.isEmpty || isLoading || modifiedText.isEmpty || modifiedText == originalText || editSummary.isEmpty)
                     .keyboardShortcut(.return, modifiers: .command)
                 }
             }
@@ -147,6 +152,7 @@ struct EditorView: View {
         originalText = ""
         modifiedText = ""
         diffHtml = ""
+        resetRuleSummary()
         do {
             let pageInfo = try await sessionViewModel.getPage(title: pageTitle)
             guard !Task.isCancelled else { return }
@@ -160,6 +166,11 @@ struct EditorView: View {
         isLoading = false
     }
 
+    private func resetRuleSummary() {
+        if editSummary == ruleSummary { editSummary = Self.defaultSummary }
+        ruleSummary = nil
+    }
+
     private func applyRules() {
         guard !originalText.isEmpty, !isLoading else { return }
         let (text, revision) = (modifiedText, page?.revision)
@@ -171,11 +182,17 @@ struct EditorView: View {
                     isLoading = false
                     return
                 }
-                if result.rulesApplied.isEmpty {
+                if result.warnings.contains("ProtectedText") {
+                    errorMessage = "The rules were not applied. A rule would change text that is protected, such as a template or a comment."
+                } else if result.rulesApplied.isEmpty {
                     errorMessage = "No rule matched this page."
                 } else {
                     modifiedText = result.newWikitext
-                    editSummary = result.summary
+                    // Keep a summary that the user wrote.
+                    if editSummary == Self.defaultSummary || editSummary == ruleSummary {
+                        editSummary = result.summary
+                        ruleSummary = result.summary
+                    }
                     diffHtml = result.diffHtml
                 }
             } catch {

@@ -8,7 +8,7 @@
 pub mod c_api;
 
 use awb_domain::profile::ThrottlePolicy;
-use awb_domain::rules::RuleSet;
+use awb_domain::rules::{RuleKind, RuleSet};
 use awb_domain::types::*;
 use awb_engine::diff_engine;
 use awb_engine::general_fixes::FixRegistry;
@@ -258,6 +258,12 @@ pub fn apply_rules(
     // Parse rules from JSON
     let rule_set: RuleSet = serde_json::from_str(&rules_json)
         .map_err(|e| FfiError::ParseError(format!("Invalid rules JSON: {}", e)))?;
+    for rule in rule_set.enabled_rules() {
+        // Name the rule by its text. The app may leave out rules, so a number could mislead.
+        let (RuleKind::Plain { find, .. } | RuleKind::Regex { pattern: find, .. }) = &rule.kind;
+        awb_engine::rules_file::check(&rule.kind)
+            .map_err(|e| FfiError::ParseError(format!("The rule for \"{find}\": {e}")))?;
+    }
 
     // Create a mock page content
     let page = PageContent {
@@ -690,6 +696,32 @@ mod tests {
         assert!(!result.new_wikitext.is_empty());
         assert!(!result.summary.is_empty());
         assert!(!result.diff_html.is_empty());
+    }
+
+    #[test]
+    fn test_apply_rules_refuses_a_rule_that_would_match_everywhere() {
+        let handle = create_session(
+            "https://en.wikipedia.org/w/api.php".to_string(),
+            "user".to_string(),
+            "pass".to_string(),
+        )
+        .unwrap();
+        // The form that the macOS app sends.
+        let rules = |pattern: &str, enabled: bool| {
+            format!(
+                r#"{{"rules":[{{"id":"E6EB691E-721E-4460-B2ED-CD349A991C65","enabled":{enabled},"order":0,
+                "kind":{{"Regex":{{"pattern":"{pattern}","replacement":"-","case_insensitive":false}}}}}}]}}"#
+            )
+        };
+        let run = |rules| apply_rules(handle, "axb".to_string(), rules);
+
+        let error = run(rules("x*", true)).err().unwrap().to_string();
+        assert!(
+            error.contains("The rule for \"x*\"") && error.contains("empty text"),
+            "{error}"
+        );
+        assert_eq!(run(rules("x+", true)).unwrap().new_wikitext, "a-b");
+        assert_eq!(run(rules("x*", false)).unwrap().new_wikitext, "axb");
     }
 
     #[test]
