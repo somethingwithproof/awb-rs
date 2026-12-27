@@ -37,7 +37,7 @@ Be respectful, constructive, and collaborative. We aim to maintain a welcoming e
    cargo test --workspace
    ```
 
-The workspace includes the Linux app, so it needs the GTK packages that the README lists.
+On Linux, the workspace needs the GTK packages that the README lists.
 
 ### Project Structure
 
@@ -231,7 +231,7 @@ Releases contain source code only. Nothing is published to crates.io.
 
 ## Getting Help
 
-- **Questions**: Open a GitHub Discussion
+- **Questions**: Open an issue
 - **Bugs**: Open an issue with reproduction steps
 - **Security Issues**: Report them privately, as [SECURITY.md](SECURITY.md) says
 

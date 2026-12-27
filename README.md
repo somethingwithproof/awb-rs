@@ -89,15 +89,12 @@ cargo install --locked --path crates/awb_cli
 
 ## Development
 
-`--workspace` includes the Linux app, also on macOS. It needs GTK 4, libadwaita and
-GtkSourceView 5:
+On Linux, `--workspace` includes the GTK app, which needs GTK 4, libadwaita and
+GtkSourceView 5. macOS and Windows do not need them.
 
 ```bash
 # Debian and Ubuntu
 sudo apt-get install libglib2.0-dev libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libdbus-1-dev pkg-config
-
-# macOS
-brew install glib gtk4 libadwaita gtksourceview5
 ```
 
 ### Build
