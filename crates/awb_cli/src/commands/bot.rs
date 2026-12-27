@@ -193,16 +193,17 @@ async fn execute_bot_run<C: MediaWikiClient>(
             .context(cat.err_save_final_checkpoint)?;
     }
 
+    // Save the JSON report before printing, which fails if the output is closed
+    tokio::fs::write(report_path, report.to_json()?)
+        .await
+        .context(cat.err_save_report)?;
+
     // Display report
     println!();
     println!("{}", style("═".repeat(60)).dim());
     println!("{}", report.to_summary_localized(args.locale));
     println!("{}", style("═".repeat(60)).dim());
 
-    // Save JSON report
-    tokio::fs::write(report_path, report.to_json()?)
-        .await
-        .context(cat.err_save_report)?;
     println!(
         "{}",
         fmt1(

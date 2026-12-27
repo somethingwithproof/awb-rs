@@ -402,11 +402,13 @@ fn visible(line: &str) -> String {
     for c in line.chars() {
         match c {
             '\t' => shown.push(c),
-            '\u{61c}'
+            '\u{ad}'
+            | '\u{61c}'
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{2069}'
-            | '\u{feff}' => shown.extend(c.escape_unicode()),
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}' => shown.extend(c.escape_unicode()),
             c if c.is_control() => shown.extend(c.escape_unicode()),
             c => shown.push(c),
         }
@@ -547,8 +549,8 @@ mod tests {
     fn test_visible() {
         assert_eq!(visible("-\tGröße 東京 😀"), "-\tGröße 東京 😀");
         assert_eq!(
-            visible("a\u{9b}\u{1b}[2K\u{202e}b"),
-            "a\\u{9b}\\u{1b}[2K\\u{202e}b"
+            visible("a\u{9b}\u{1b}[2K\u{202e}\u{ad}\u{e0041}b"),
+            "a\\u{9b}\\u{1b}[2K\\u{202e}\\u{ad}\\u{e0041}b"
         );
     }
 
