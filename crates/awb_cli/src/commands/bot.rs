@@ -8,6 +8,7 @@ use awb_domain::rules::RuleSet;
 use awb_engine::general_fixes::FixRegistry;
 use awb_engine::transform::TransformEngine;
 use awb_mw_api::client::MediaWikiClient;
+use awb_security::CredentialPort;
 use console::style;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -52,7 +53,7 @@ fn load_or_create_checkpoint(checkpoint_path: Option<&Path>, cat: &Catalog) -> R
     Ok(Checkpoint::new())
 }
 
-pub async fn run(args: BotRunArgs) -> Result<()> {
+pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()> {
     let cat = args.locale.catalog();
     super::emit_stdout_line(&format!("{}", style(cat.bot_title).bold().cyan()));
     super::emit_stdout_line(&format!("{}: {}", cat.label_wiki, args.wiki));
@@ -75,6 +76,7 @@ pub async fn run(args: BotRunArgs) -> Result<()> {
         &args.wiki,
         &args.profile_path,
         &args.auth_profile,
+        cred_store,
         cat,
     )
     .await?;
@@ -208,6 +210,7 @@ async fn execute_bot_run<C: MediaWikiClient>(
 mod tests {
     use super::*;
     use crate::commands::test_support::{TestTempDir, write_test_profile};
+    use awb_security::InMemoryCredentialStore;
 
     #[test]
     fn test_bot_mode_label() {
@@ -256,8 +259,9 @@ mod tests {
         let tmp = TestTempDir::new("bot-run");
         let wiki = Url::parse("https://en.wikipedia.org/w/api.php").unwrap();
 
+        let store = InMemoryCredentialStore::new();
         let missing = tmp.path().join("missing.toml");
-        let err = run(BotRunArgs {
+        let args = BotRunArgs {
             wiki: wiki.clone(),
             profile_path: missing,
             max_edits: Some(5),
@@ -268,9 +272,8 @@ mod tests {
             skip_on_warning: false,
             log_every_n: 10,
             locale: Locale::De,
-        })
-        .await
-        .unwrap_err();
+        };
+        let err = run(args, &store).await.unwrap_err();
         assert!(
             err.to_string()
                 .contains(Locale::De.catalog().err_load_profile)
@@ -278,7 +281,7 @@ mod tests {
 
         let valid = tmp.path().join("profiles.toml");
         write_test_profile(&valid, "bot-main", &wiki);
-        let err = run(BotRunArgs {
+        let args = BotRunArgs {
             wiki,
             profile_path: valid,
             max_edits: None,
@@ -289,9 +292,8 @@ mod tests {
             skip_on_warning: true,
             log_every_n: 5,
             locale: Locale::Fr,
-        })
-        .await
-        .unwrap_err();
+        };
+        let err = run(args, &store).await.unwrap_err();
         assert!(
             err.to_string()
                 .contains(Locale::Fr.catalog().err_no_stored_creds)

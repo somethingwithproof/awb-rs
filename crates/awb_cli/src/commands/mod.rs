@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use awb_domain::i18n::Catalog;
 use awb_domain::profile::AuthMethod;
 use awb_mw_api::client::{MediaWikiClient, ReqwestMwClient};
-use awb_security::{CredentialPort, InMemoryCredentialStore};
+use awb_security::CredentialPort;
 use awb_storage::TomlConfigStore;
 use console::style;
 use std::path::Path;
@@ -63,6 +63,7 @@ pub(crate) async fn connect_authenticated_client(
     wiki: &Url,
     profile_path: &Path,
     auth_profile: &str,
+    cred_store: &dyn CredentialPort,
     cat: &Catalog,
 ) -> Result<(ReqwestMwClient, String)> {
     // Load profile
@@ -72,7 +73,6 @@ pub(crate) async fn connect_authenticated_client(
         .context(cat.err_load_profile)?;
 
     // Get credentials
-    let cred_store = InMemoryCredentialStore::new();
     let password = cred_store
         .get_password(auth_profile)
         .context(cat.err_no_stored_creds)?;
@@ -273,6 +273,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use awb_domain::i18n::Locale;
+    use awb_security::InMemoryCredentialStore;
     use secrecy::SecretString;
 
     #[test]
@@ -332,13 +333,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_connect_authenticated_client_uses_saved_password() {
+        let tmp = test_support::TestTempDir::new("connect-saved");
+        // Nothing listens here: reaching the login step is what proves the
+        // saved password was found.
+        let wiki = Url::parse("http://127.0.0.1:9/w/api.php").unwrap();
+        let cat = Locale::En.catalog();
+        let profile_path = tmp.path().join("config.toml");
+        test_support::write_test_profile(&profile_path, "default", &wiki);
+        let store = InMemoryCredentialStore::new();
+        store
+            .set_password("default", &test_support::dummy_credential())
+            .expect("save password");
+
+        let err = connect_authenticated_client(&wiki, &profile_path, "default", &store, cat)
+            .await
+            .err()
+            .expect("login cannot succeed without a server");
+        assert!(err.to_string().contains(cat.err_login_failed), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn test_connect_authenticated_client_missing_profile_and_creds() {
         let tmp = test_support::TestTempDir::new("connect");
         let wiki = Url::parse("https://en.wikipedia.org/w/api.php").unwrap();
         let cat = Locale::Fr.catalog();
 
+        let store = InMemoryCredentialStore::new();
         let missing_path = tmp.path().join("missing.toml");
-        let err = connect_authenticated_client(&wiki, &missing_path, "default", cat)
+        let err = connect_authenticated_client(&wiki, &missing_path, "default", &store, cat)
             .await
             .err()
             .expect("expected missing profile error");
@@ -346,7 +369,7 @@ mod tests {
 
         let valid_path = tmp.path().join("config.toml");
         test_support::write_test_profile(&valid_path, "default", &wiki);
-        let err = connect_authenticated_client(&wiki, &valid_path, "default", cat)
+        let err = connect_authenticated_client(&wiki, &valid_path, "default", &store, cat)
             .await
             .err()
             .expect("expected missing credentials error");

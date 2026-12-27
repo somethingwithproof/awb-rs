@@ -6,6 +6,7 @@ use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
 use awb_domain::types::Title;
 use awb_engine::diff_engine::{compute_diff, to_unified};
 use awb_mw_api::client::{EditRequest, MediaWikiClient};
+use awb_security::CredentialPort;
 use chrono::Utc;
 use console::style;
 use dialoguer::Select;
@@ -29,6 +30,7 @@ pub async fn run(
     batch: bool,
     dry_run: bool,
     auth_profile: String,
+    cred_store: &dyn CredentialPort,
     locale: Locale,
 ) -> Result<()> {
     let cat = locale.catalog();
@@ -47,7 +49,8 @@ pub async fn run(
     super::emit_stdout_line("");
 
     let (client, _password) =
-        super::connect_authenticated_client(&wiki, &profile_path, &auth_profile, cat).await?;
+        super::connect_authenticated_client(&wiki, &profile_path, &auth_profile, cred_store, cat)
+            .await?;
 
     // For demo purposes, generate a simple page list
     // In real usage, this would come from the profile configuration
@@ -259,6 +262,7 @@ mod tests {
     use super::*;
     use crate::commands::test_support::{MockMwClient, TestTempDir, write_test_profile};
     use awb_domain::types::Namespace;
+    use awb_security::InMemoryCredentialStore;
 
     #[test]
     fn test_mode_label_variants() {
@@ -293,6 +297,7 @@ mod tests {
         let tmp = TestTempDir::new("run");
         let wiki = Url::parse("https://en.wikipedia.org/w/api.php").unwrap();
 
+        let store = InMemoryCredentialStore::new();
         let missing = tmp.path().join("nonexistent.toml");
         for (batch, dry_run, locale) in [
             (false, true, Locale::En),
@@ -306,6 +311,7 @@ mod tests {
                 batch,
                 dry_run,
                 "default".to_string(),
+                &store,
                 locale,
             )
             .await
@@ -316,9 +322,17 @@ mod tests {
         let valid = tmp.path().join("profiles.toml");
         write_test_profile(&valid, "bot-main", &wiki);
         let cat = Locale::Es.catalog();
-        let err = run(wiki, valid, false, true, "bot-main".to_string(), Locale::Es)
-            .await
-            .unwrap_err();
+        let err = run(
+            wiki,
+            valid,
+            false,
+            true,
+            "bot-main".to_string(),
+            &store,
+            Locale::Es,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains(cat.err_no_stored_creds));
     }
 

@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use awb_domain::i18n::{Locale, extract_cli_lang_os};
+use awb_security::KeyringCredentialStore;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 use url::Url;
@@ -240,7 +241,10 @@ async fn main() -> Result<()> {
             batch,
             dry_run,
             auth_profile,
-        } => commands::run::run(wiki, profile, batch, dry_run, auth_profile, locale).await,
+        } => {
+            let store = KeyringCredentialStore::new();
+            commands::run::run(wiki, profile, batch, dry_run, auth_profile, &store, locale).await
+        }
         Commands::ExportLog { format, output } => {
             commands::export::run(format, output, locale).await
         }
@@ -255,7 +259,7 @@ async fn main() -> Result<()> {
             skip_on_warning,
             log_every_n,
         } => {
-            commands::bot::run(commands::bot::BotRunArgs {
+            let args = commands::bot::BotRunArgs {
                 wiki,
                 profile_path: profile,
                 max_edits,
@@ -266,8 +270,8 @@ async fn main() -> Result<()> {
                 skip_on_warning,
                 log_every_n,
                 locale,
-            })
-            .await
+            };
+            commands::bot::run(args, &KeyringCredentialStore::new()).await
         }
         Commands::OAuth(oauth_cmd) => match oauth_cmd {
             OAuthCommands::Setup {

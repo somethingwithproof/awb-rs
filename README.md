@@ -127,10 +127,10 @@ cargo fmt --all
 The command line is incomplete. `list`, `login` and `o-auth setup` do
 real work. The following do not work yet:
 
-- `run` and `bot` look for the password in an in-memory store, not in the
-  keyring that `login` writes to, so they stop before editing.
-- Past that step, `run` and `bot` use fixed placeholder titles (`Test Page 1`,
-  `Test Page 2`, ...) and do not load rules from a file.
+- `run` and `bot` sign in with the password saved by `login`, but then use
+  fixed placeholder titles (`Test Page 1`, `Test Page 2`, ...) and do not load
+  rules from a file. They also cannot read page text from MediaWiki's default
+  response format, so they report no changes.
 - `export-log` writes an export with no events.
 - `list --source watchlist` queries the watchlist without signing in, so it
   fails.
@@ -147,6 +147,34 @@ awb-rs login --wiki https://en.wikipedia.org/w/api.php --username MyBot
 # OAuth 1.0a
 awb-rs o-auth setup --wiki https://en.wikipedia.org/w/api.php \
   --consumer-key YOUR_KEY --access-token YOUR_TOKEN
+```
+
+`run` and `bot` use bot passwords only. `--profile` names a TOML file, and
+`--auth-profile` (default `default`) picks the entry in it. Use the same name
+as `login --profile`, which is the key the password is saved under. The
+password is sent to the wiki given by `--wiki`.
+
+```toml
+[preferences]
+default_profile = "default"
+theme = "system"
+diff_mode = "unified"
+diff_context_lines = 3
+auto_save_interval_secs = 30
+confirm_large_change_threshold = 500
+log_level = "info"
+
+[profiles.default]
+id = "default"
+name = "My bot"
+api_url = "https://en.wikipedia.org/w/api.php"
+default_namespaces = []
+auth_method = { type = "BotPassword", username = "MyBot@awb" }
+throttle_policy = { min_edit_interval = 12, maxlag = 5, max_retries = 3, backoff_base = 2 }
+```
+
+```bash
+awb-rs run --wiki https://en.wikipedia.org/w/api.php --profile bot.toml --dry-run
 ```
 
 ### Listing pages
