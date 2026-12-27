@@ -15,15 +15,21 @@
 //! - If any sentinel leaks or restoration count mismatches → return original text (fail closed).
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-/// A sentinel prefix that is extremely unlikely in real wikitext.
-const SENTINEL_PREFIX: &str = "\x00\x01AWB_MASK_";
-const SENTINEL_SUFFIX: &str = "\x00\x02";
+/// Each region is replaced with one character from a private-use plane: the first
+/// region with `FIRST`, the next with the character after it, and so on. A rule that
+/// looks for letters, digits or spaces cannot match them, and nothing can split them.
+const FIRST: char = '\u{F0000}';
+const LAST: char = '\u{FFFFD}';
 
-/// Global nonce counter to ensure each mask() call uses unique sentinels.
-/// SeqCst ordering ensures proper synchronization across threads.
-static MASK_NONCE: AtomicU64 = AtomicU64::new(0);
+fn is_sentinel(c: char) -> bool {
+    (FIRST..=LAST).contains(&c)
+}
+
+fn sentinel(index: usize) -> Option<char> {
+    let c = char::from_u32(FIRST as u32 + u32::try_from(index).ok()?)?;
+    is_sentinel(c).then_some(c)
+}
 
 /// Holds masked regions and the masked text.
 #[derive(Debug)]
@@ -32,8 +38,8 @@ pub struct MaskedText {
     pub masked: String,
     /// The original regions, in order, corresponding to sentinel indices.
     regions: Vec<String>,
-    /// The sentinel prefix used for this masking (includes nonce).
-    sentinel_base: String,
+    /// The text could not be masked, so it must not be changed.
+    blocked: bool,
     /// The original text, kept for fail-closed restoration.
     original: String,
 }
@@ -51,62 +57,33 @@ impl MaskedText {
 
     /// Restore all sentinels with original content.
     /// If any sentinel is missing or extra sentinels remain, returns the original text unchanged (fail closed).
-    ///
-    /// Uses single-pass assembly to avoid O(n*m) repeated string copies.
-    pub fn unmask(self) -> String {
-        if self.regions.is_empty() {
-            return self.masked;
+    pub fn unmask(mut self) -> String {
+        let original = std::mem::take(&mut self.original);
+        self.restore(&original).unwrap_or(original)
+    }
+
+    /// Like `unmask`, but returns `None` if the transformation changed protected text.
+    pub fn try_unmask(mut self) -> Option<String> {
+        let original = std::mem::take(&mut self.original);
+        self.restore(&original)
+    }
+
+    fn restore(self, original: &str) -> Option<String> {
+        if self.blocked {
+            return (self.masked == original).then_some(self.masked);
         }
-
-        // Single-pass: scan through masked text, find sentinels, assemble result
-        let mut result = String::with_capacity(self.masked.len());
-        let mut pos = 0;
-        let mut restored_count = 0;
-        let masked = &self.masked;
-
-        while pos < masked.len() {
-            // Check if current position starts with the sentinel base
-            if masked[pos..].starts_with(&self.sentinel_base) {
-                // Parse the sentinel index directly instead of iterating
-                let after_base = pos + self.sentinel_base.len();
-
-                // Find the end of the numeric index (before SENTINEL_SUFFIX)
-                if let Some(suffix_pos) = masked[after_base..].find(SENTINEL_SUFFIX) {
-                    let index_str = &masked[after_base..after_base + suffix_pos];
-
-                    // Parse the index
-                    if let Ok(idx) = index_str.parse::<usize>() {
-                        if idx < self.regions.len() {
-                            // Valid sentinel — restore it
-                            result.push_str(&self.regions[idx]);
-                            pos = after_base + suffix_pos + SENTINEL_SUFFIX.len();
-                            restored_count += 1;
-                        } else {
-                            // Index out of bounds — fail closed
-                            return self.original;
-                        }
-                    } else {
-                        // Malformed index — fail closed
-                        return self.original;
-                    }
-                } else {
-                    // No suffix found — fail closed
-                    return self.original;
-                }
+        let mut regions: Vec<Option<String>> = self.regions.into_iter().map(Some).collect();
+        let mut result = String::with_capacity(original.len());
+        for c in self.masked.chars() {
+            if is_sentinel(c) {
+                // Each region has to come back exactly once.
+                let index = (c as u32 - FIRST as u32) as usize;
+                result.push_str(&regions.get_mut(index)?.take()?);
             } else {
-                // Copy character
-                let ch = masked[pos..].chars().next().unwrap();
-                result.push(ch);
-                pos += ch.len_utf8();
+                result.push(c);
             }
         }
-
-        // Verify all sentinels were restored exactly once
-        if restored_count != self.regions.len() {
-            return self.original;
-        }
-
-        result
+        regions.iter().all(Option::is_none).then_some(result)
     }
 }
 
@@ -114,102 +91,76 @@ impl MaskedText {
 ///
 /// Protected regions (in scan order):
 /// 1. HTML comments: `<!-- ... -->`
-/// 2. Extension tags (case-insensitive): `<nowiki>`, `<pre>`, `<code>`,
-///    `<syntaxhighlight>`, `<math>`, `<source>`
+/// 2. The extension tags in `EXTENSION_TAGS`, and `<ref name="...">` without the text
 /// 3. Templates: `{{...}}` (brace-depth tracking)
-/// 4. File/Image links: `[[File:...]]` / `[[Image:...]]` (bracket-depth tracking)
+/// 4. Links to files: `[[File:...]]`, and other names that end like a file
 ///
-/// If the input already contains the sentinel prefix, returns the text unmasked
-/// (fail closed — we cannot safely mask).
+/// If the input already contains sentinels, or has too many regions, any change to
+/// the text is refused when it is unmasked.
 pub fn mask(text: &str) -> MaskedText {
-    // Fail closed if sentinel already present
-    if text.contains(SENTINEL_PREFIX) {
-        return MaskedText {
-            masked: text.to_string(),
-            regions: Vec::new(),
-            sentinel_base: String::new(),
-            original: text.to_string(),
-        };
+    let blocked = MaskedText {
+        masked: text.to_string(),
+        regions: Vec::new(),
+        blocked: true,
+        original: text.to_string(),
+    };
+    if text.contains(is_sentinel) {
+        return blocked;
     }
 
-    let nonce = MASK_NONCE.fetch_add(1, Ordering::SeqCst);
-    let sentinel_base = format!("{}{}N", SENTINEL_PREFIX, nonce);
     let mut regions: Vec<String> = Vec::new();
     let mut result = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let len = bytes.len();
     let mut i = 0;
-
-    while i < len {
-        // 1. HTML comments: <!-- ... -->
-        if i + 4 <= len
-            && &bytes[i..i + 4] == b"<!--"
-            && let Some(end) = find_bytes(bytes, i + 4, b"-->")
-        {
-            let end = end + 3; // include -->
-            let region = &text[i..end];
-            let idx = regions.len();
-            regions.push(region.to_string());
-            result.push_str(&format!("{}{}{}", sentinel_base, idx, SENTINEL_SUFFIX));
+    while let Some(c) = text[i..].chars().next() {
+        if let Some(end) = protected_region(text, i) {
+            let Some(sentinel) = sentinel(regions.len()) else {
+                return blocked;
+            };
+            regions.push(text[i..end].to_string());
+            result.push(sentinel);
             i = end;
-            continue;
+        } else {
+            result.push(c);
+            i += c.len_utf8();
         }
-
-        // 2. Extension tags (case-insensitive)
-        if bytes[i] == b'<'
-            && let Some((tag_name, close_pos)) = try_match_extension_tag(text, i)
-        {
-            let region = &text[i..close_pos];
-            let idx = regions.len();
-            regions.push(region.to_string());
-            result.push_str(&format!("{}{}{}", sentinel_base, idx, SENTINEL_SUFFIX));
-            i = close_pos;
-            let _ = tag_name; // used in try_match_extension_tag
-            continue;
-        }
-
-        // 3. Templates: {{ ... }} with brace-depth tracking
-        if i + 1 < len
-            && bytes[i] == b'{'
-            && bytes[i + 1] == b'{'
-            && let Some(end) = find_matching_braces(bytes, i)
-        {
-            let region = &text[i..end];
-            let idx = regions.len();
-            regions.push(region.to_string());
-            result.push_str(&format!("{}{}{}", sentinel_base, idx, SENTINEL_SUFFIX));
-            i = end;
-            continue;
-        }
-
-        // 4. File/Image links: [[File:...]] or [[Image:...]]
-        if i + 2 < len
-            && bytes[i] == b'['
-            && bytes[i + 1] == b'['
-            && is_file_or_image_link(text, i)
-            && let Some(end) = find_matching_brackets(bytes, i)
-        {
-            let region = &text[i..end];
-            let idx = regions.len();
-            regions.push(region.to_string());
-            result.push_str(&format!("{}{}{}", sentinel_base, idx, SENTINEL_SUFFIX));
-            i = end;
-            continue;
-        }
-
-        // No match — copy character
-        // Advance by UTF-8 character
-        let ch = text[i..].chars().next().unwrap();
-        result.push(ch);
-        i += ch.len_utf8();
     }
 
     MaskedText {
         masked: result,
         regions,
-        sentinel_base,
+        blocked: false,
         original: text.to_string(),
     }
+}
+
+/// Returns the end of the protected region that starts at `start`, if there is one.
+fn protected_region(text: &str, start: usize) -> Option<usize> {
+    let rest = &text[start..];
+    if rest.starts_with('<') {
+        find_comment_or_tag(text, start).or_else(|| find_ref_tag(text, start))
+    } else if rest.starts_with("{{") {
+        find_matching_braces(text, start)
+    } else if rest.starts_with("[[") && is_file_link(text, start) {
+        find_matching_brackets(text.as_bytes(), start)
+    } else {
+        None
+    }
+}
+
+fn find_comment_or_tag(text: &str, start: usize) -> Option<usize> {
+    if text[start..].starts_with("<!--") {
+        return find_bytes(text.as_bytes(), start + 4, b"-->").map(|end| end + 3);
+    }
+    try_match_extension_tag(text, start)
+}
+
+/// The opening tag of a named reference. Its name can also be used in a template,
+/// where it stays the same.
+fn find_ref_tag(text: &str, start: usize) -> Option<usize> {
+    let rest = &text[start..];
+    let is_ref = rest.get(..4)?.eq_ignore_ascii_case("<ref");
+    (is_ref && rest[4..].starts_with(char::is_whitespace))
+        .then(|| rest.find('>').map(|end| start + end + 1))?
 }
 
 /// Convenience: mask, transform, unmask. Returns original on any failure.
@@ -221,7 +172,7 @@ where
         return Cow::Borrowed(text);
     }
     let mut masked = mask(text);
-    if masked.regions.is_empty() {
+    if masked.regions.is_empty() && !masked.blocked {
         // Nothing to mask — apply directly
         let result = f(text);
         if result == text {
@@ -254,60 +205,55 @@ fn find_bytes(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
 }
 
 /// Extension tags we protect (case-insensitive).
-const EXTENSION_TAGS: &[&str] = &["nowiki", "pre", "code", "syntaxhighlight", "math", "source"];
+const EXTENSION_TAGS: &[&str] = &[
+    "nowiki",
+    "pre",
+    "code",
+    "syntaxhighlight",
+    "math",
+    "source",
+    "gallery",
+    "score",
+    "timeline",
+    "chem",
+    "ce",
+    "templatedata",
+    "graph",
+    "mapframe",
+    "maplink",
+];
 
 /// Try to match an extension tag at position `start` (which points to '<').
-/// Returns (tag_name, end_position_exclusive) if matched.
+/// Returns its end (exclusive) if matched.
 ///
 /// Known limitation: attributes containing a literal `>` (e.g., `<nowiki attr="a>b">`)
-/// may cause the parser to find the closing `>` too early. This is extremely rare in
-/// real wikitext and the fail-closed design means the content would simply not be masked
-/// (i.e., transforms could modify it), which is safe — just suboptimal.
-fn try_match_extension_tag(text: &str, start: usize) -> Option<(&'static str, usize)> {
-    let rest = &text[start..];
-    // Must start with '<'
-    if !rest.starts_with('<') {
-        return None;
+/// may cause the parser to find the closing `>` too early.
+fn try_match_extension_tag(text: &str, start: usize) -> Option<usize> {
+    let after_lt = text[start..].strip_prefix('<')?;
+    let tag = EXTENSION_TAGS.iter().find(|tag| {
+        after_lt
+            .get(..tag.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(tag))
+            && (after_lt[tag.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
+                || after_lt[tag.len()..].starts_with("/>"))
+    })?;
+    let after_name = start + 1 + tag.len();
+    let open_end = after_name + text[after_name..].find('>')? + 1;
+    if text[..open_end].ends_with("/>") {
+        return Some(open_end);
     }
-    let after_lt = &rest[1..];
 
-    for &tag in EXTENSION_TAGS {
-        // Check opening tag (case-insensitive)
-        if after_lt.len() >= tag.len() && after_lt[..tag.len()].eq_ignore_ascii_case(tag) {
-            // After tag name must be '>' or whitespace (for attributes) or '/>'
-            let after_name = &after_lt[tag.len()..];
-            if after_name.starts_with('>')
-                || after_name.starts_with(' ')
-                || after_name.starts_with('\t')
-                || after_name.starts_with('\n')
-                || after_name.starts_with("/>")
-            {
-                // Self-closing: <tag ... />
-                if let Some(gt) = after_name.find("/>") {
-                    // Check if there's a '>' before '/>'
-                    if let Some(gt_single) = after_name.find('>') {
-                        if gt_single < gt {
-                            // Non-self-closing, look for closing tag
-                        } else {
-                            return Some((tag, start + 1 + tag.len() + gt + 2));
-                        }
-                    } else {
-                        return Some((tag, start + 1 + tag.len() + gt + 2));
-                    }
-                }
-
-                // Find closing tag: </tag>
-                let close_pattern_lower = format!("</{}>", tag);
-                // Case-insensitive search for closing tag
-                let search_start = start + 1 + tag.len();
-                let search_text = &text[search_start..];
-                if let Some(pos) = find_case_insensitive(search_text, &close_pattern_lower) {
-                    return Some((tag, search_start + pos + close_pattern_lower.len()));
-                }
-            }
+    // The closing tag may have spaces: </tag >
+    let close = format!("</{tag}");
+    let mut from = open_end;
+    loop {
+        let end = from + find_case_insensitive(&text[from..], &close)? + close.len();
+        let rest = text[end..].trim_start();
+        if rest.starts_with('>') {
+            return Some(text.len() - rest.len() + 1);
         }
+        from = end;
     }
-    None
 }
 
 /// Case-insensitive substring search.
@@ -333,25 +279,21 @@ fn find_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
 ///
 /// Skips over HTML comments (`<!-- ... -->`) and extension tag blocks inside
 /// the template to avoid false matches on `}}` within those regions.
-/// SAFETY: `{`, `}`, `<`, `-`, `>` are all ASCII (< 0x80) and cannot appear
-/// as continuation bytes in multi-byte UTF-8, so byte-level scanning is safe.
-fn find_matching_braces(bytes: &[u8], start: usize) -> Option<usize> {
+/// SAFETY: `{`, `}` and `<` are ASCII (< 0x80) and cannot appear as continuation
+/// bytes in multi-byte UTF-8, so byte-level scanning is safe.
+fn find_matching_braces(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut depth = 0i32;
     let mut i = start;
-    let len = bytes.len();
-    while i < len {
-        // Skip HTML comments: <!-- ... -->
-        if i + 3 < len
-            && &bytes[i..i + 4] == b"<!--"
-            && let Some(end) = find_bytes(bytes, i + 4, b"-->")
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(end) = find_comment_or_tag(text, i)
         {
-            i = end + 3;
-            continue;
-        }
-        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            i = end;
+        } else if bytes[i..].starts_with(b"{{") {
             depth += 1;
             i += 2;
-        } else if i + 1 < len && bytes[i] == b'}' && bytes[i + 1] == b'}' {
+        } else if bytes[i..].starts_with(b"}}") {
             depth -= 1;
             i += 2;
             if depth == 0 {
@@ -361,14 +303,29 @@ fn find_matching_braces(bytes: &[u8], start: usize) -> Option<usize> {
             i += 1;
         }
     }
-    None // Unmatched — don't mask (fail closed: leave as-is)
+    None // Unmatched — don't mask
 }
 
-/// Check if `[[` at `start` is a File: or Image: link (case-insensitive).
-fn is_file_or_image_link(text: &str, start: usize) -> bool {
+/// Check if `[[` at `start` links to a file. The namespace has another name on many
+/// wikis, such as `Datei:`, so the end of the name counts too.
+fn is_file_link(text: &str, start: usize) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".tif", ".tiff", ".xcf", ".pdf", ".djvu",
+        ".ogg", ".oga", ".ogv", ".opus", ".mp3", ".wav", ".flac", ".mid", ".webm", ".mpg", ".mpeg",
+        ".stl",
+    ];
     let after = &text[start + 2..];
-    (after.len() >= 5 && after[..5].eq_ignore_ascii_case("file:"))
-        || (after.len() >= 6 && after[..6].eq_ignore_ascii_case("image:"))
+    let target = after
+        .split(['|', ']', '[', '\n'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let Some((namespace, name)) = target.trim_start_matches(':').split_once(':') else {
+        return false;
+    };
+    matches!(namespace.trim(), "file" | "image" | "media")
+        || EXTENSIONS.iter().any(|extension| name.ends_with(extension))
 }
 
 /// Find matching `]]` for `[[` at position `start`. Returns exclusive end position.
@@ -411,7 +368,7 @@ mod tests {
     fn test_roundtrip_html_comment() {
         let text = "Before <!-- this is hidden --> After";
         let masked = mask(text);
-        assert!(masked.masked.contains(SENTINEL_PREFIX));
+        assert!(masked.masked.contains(is_sentinel));
         assert!(!masked.masked.contains("this is hidden"));
         assert_eq!(masked.unmask(), text);
     }
@@ -549,10 +506,12 @@ mod tests {
 
     #[test]
     fn test_sentinel_collision_fails_closed() {
-        let text = format!("Text with {}0{} in it", SENTINEL_PREFIX, SENTINEL_SUFFIX);
-        let masked = mask(&text);
-        assert!(masked.regions.is_empty());
-        assert_eq!(masked.unmask(), text);
+        let text = "Text with \u{F0000} in {{it}}";
+        assert_eq!(mask(text).try_unmask().as_deref(), Some(text));
+        let mut masked = mask(text);
+        masked.transform(|t| t.replace("Text", "text"));
+        assert_eq!(masked.try_unmask(), None);
+        assert_eq!(with_masking(text, |t| t.replace("it", "")), text);
     }
 
     #[test]
@@ -686,10 +645,54 @@ mod tests {
     }
 
     #[test]
-    fn test_nonce_prevents_cross_mask_collision() {
-        // CRITICAL-1: two mask() calls should use different sentinels
-        let m1 = mask("{{a}}");
-        let m2 = mask("{{b}}");
-        assert_ne!(m1.sentinel_base, m2.sentinel_base);
+    fn test_regions_are_not_mixed_up() {
+        let text = "{{a}} text 0 {{b}}";
+        for swap in [("{{b}}", "{{a}}"), ("{{a}}", "{{b}}")] {
+            let mut masked = mask(text);
+            let find = |region: &str| {
+                let index = masked.regions.iter().position(|r| r == region).unwrap();
+                sentinel(index).unwrap().to_string()
+            };
+            let (from, to) = (find(swap.0), find(swap.1));
+            masked.transform(|t| t.replace(&from, &to));
+            assert_eq!(masked.try_unmask(), None);
+        }
+    }
+
+    #[test]
+    fn test_other_scripts() {
+        for text in [
+            "[[Россия]] и [[日本]]",
+            "[[1999 – 2000 season]]",
+            "x <日本語",
+            "<ré>",
+            "[[",
+            "<",
+        ] {
+            let masked = mask(text);
+            assert_eq!(masked.masked, text);
+            assert_eq!(masked.unmask(), text);
+        }
+    }
+
+    #[test]
+    fn test_whole_text_is_one_region() {
+        for text in [
+            "[[Datei:x.jpg|mini|cap]]",
+            "[[ File:x|cap [[link]] ]]",
+            "[[Media:x.unknown]]",
+            "[[:Файл:x.SVG]]",
+            "<gallery>\nx.jpg|teh\n</gallery>",
+            "<nowiki>a</nowikix></nowiki\n>",
+            "<nowiki />",
+            "{{a|<nowiki>}}</nowiki>|b}}",
+            "<ref name=\"teh\">",
+            "<ref name=teh />",
+        ] {
+            assert_eq!(mask(text).masked.chars().count(), 1, "{text}");
+        }
+        for text in ["<ref>teh</ref>", "[[Wikipedia:x]]", "[[x.jpg]]"] {
+            assert_eq!(mask(text).masked, text);
+        }
     }
 }

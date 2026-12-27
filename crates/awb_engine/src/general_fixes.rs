@@ -457,9 +457,7 @@ impl FixModule for CategorySorting {
         0
     }
     fn apply<'a>(&self, text: &'a str, _ctx: &FixContext) -> Cow<'a, str> {
-        // PLACEHOLDER uses \x02 prefix to avoid collision with masking sentinels (\x00 prefix).
-        // This is safe because masking runs at a higher level and category sorting operates
-        // on already-masked text where sentinel regions are replaced with \x00\x01AWB_MASK_* tokens.
+        // Masking sentinels are private-use characters, so they cannot collide with this.
         const PLACEHOLDER: &str = "\x02AWB_SORT_PLACEHOLDER\x02";
 
         // Fail closed: if input already contains the placeholder, do not modify
@@ -548,7 +546,7 @@ impl FixModule for CategorySorting {
 /// operations, because their parameters require specialized understanding of citation syntax.
 ///
 /// When masking runs:
-/// - All `{{cite ...}}` templates are replaced with masking sentinels (`\x00\x01AWB_MASK_*`)
+/// - All `{{cite ...}}` templates are replaced with masking sentinels (private-use characters)
 /// - This fix sees only the masked text, not the original template content
 /// - Parameter renames like `accessdate` → `access-date` are **not applied**
 /// - The fix returns the text unchanged

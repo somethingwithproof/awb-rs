@@ -88,7 +88,7 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
     super::emit_stdout_line("");
 
     // Before signing in, so that a bad file stops the run early.
-    let engine = super::load_rules(&args.rules_path).await?;
+    let rules = super::load_rules(&args.rules_path).await?;
     let pages: Vec<String> = super::list::read_page_list(&args.pages_path, cat)
         .await?
         .into_iter()
@@ -109,16 +109,7 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
     ));
 
-    execute_bot_run(
-        client,
-        password,
-        account,
-        &args,
-        engine,
-        pages,
-        &report_path,
-    )
-    .await
+    execute_bot_run(client, password, account, &args, rules, pages, &report_path).await
 }
 
 async fn execute_bot_run<C: MediaWikiClient>(
@@ -126,7 +117,7 @@ async fn execute_bot_run<C: MediaWikiClient>(
     password: String,
     account: String,
     args: &BotRunArgs,
-    engine: TransformEngine,
+    (engine, rules): (TransformEngine, String),
     pages: Vec<String>,
     report_path: &Path,
 ) -> Result<()> {
@@ -150,8 +141,7 @@ async fn execute_bot_run<C: MediaWikiClient>(
 
     // Load or create checkpoint
     let mode = if args.dry_run { "dry run" } else { "edits" };
-    let rules = args.rules_path.file_name().unwrap_or_default();
-    let job = format!("{} ({mode}, {})", args.wiki, rules.display());
+    let job = format!("{} ({mode}, {rules})", args.wiki);
     let checkpoint = load_or_create_checkpoint(args.checkpoint_path.as_deref(), &job, cat)?;
 
     // Create and run bot
@@ -232,6 +222,18 @@ mod tests {
         TestTempDir, double_space_rule, write_test_profile, write_test_rules,
     };
     use awb_security::InMemoryCredentialStore;
+
+    #[tokio::test]
+    async fn test_name_of_rules_changes_with_their_text() {
+        let tmp = TestTempDir::new("rules-name");
+        let path = write_test_rules(tmp.path());
+        let (_, first) = crate::commands::load_rules(&path).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text + "\ncomment = \"x\"").unwrap();
+        let (_, second) = crate::commands::load_rules(&path).await.unwrap();
+        assert!(first.starts_with("rules.toml "), "{first}");
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn test_bot_mode_label() {
@@ -396,7 +398,7 @@ mod tests {
             crate::commands::test_support::dummy_credential(),
             "Example bot".to_string(),
             &args,
-            double_space_rule(),
+            (double_space_rule(), "rules".to_string()),
             vec!["Page 1".to_string(), "Page 2".to_string()],
             &report_path,
         )
@@ -415,7 +417,7 @@ mod tests {
             crate::commands::test_support::dummy_credential(),
             "Example bot".to_string(),
             &args,
-            double_space_rule(),
+            (double_space_rule(), "rules".to_string()),
             vec!["Page 1".to_string(), "Page 2".to_string()],
             &report_path2,
         )
@@ -433,7 +435,7 @@ mod tests {
             crate::commands::test_support::dummy_credential(),
             "Example bot".to_string(),
             &args,
-            double_space_rule(),
+            (double_space_rule(), "rules".to_string()),
             vec!["Page 1".to_string()],
             &report_path2,
         )
@@ -444,7 +446,6 @@ mod tests {
         // Nor must the progress with other rules.
         let args = BotRunArgs {
             dry_run: true,
-            rules_path: tmp.path().join("other.toml"),
             ..args
         };
         let err = execute_bot_run(
@@ -452,7 +453,7 @@ mod tests {
             crate::commands::test_support::dummy_credential(),
             "Example bot".to_string(),
             &args,
-            double_space_rule(),
+            (double_space_rule(), "other".to_string()),
             vec!["Page 1".to_string()],
             &report_path2,
         )

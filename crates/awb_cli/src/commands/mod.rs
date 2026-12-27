@@ -8,16 +8,23 @@ pub mod login;
 pub mod oauth;
 pub mod run;
 
-/// Reads the rules for `run` and `bot`.
+/// Reads the rules for `run` and `bot`. Also returns a name for them that changes
+/// with their text.
 async fn load_rules(
     path: &std::path::Path,
-) -> anyhow::Result<awb_engine::transform::TransformEngine> {
+) -> anyhow::Result<(awb_engine::transform::TransformEngine, String)> {
     use anyhow::Context;
     let text = tokio::fs::read_to_string(path)
         .await
         .with_context(|| format!("Cannot read the rules file {}", path.display()))?;
-    awb_engine::rules_file::parse(&text)
-        .with_context(|| format!("Cannot use the rules file {}", path.display()))
+    let engine = awb_engine::rules_file::parse(&text)
+        .with_context(|| format!("Cannot use the rules file {}", path.display()))?;
+    // FNV-1a. The hashes in std may change between Rust versions.
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let name = path.file_name().unwrap_or_default().display();
+    Ok((engine, format!("{name} {hash:016x}")))
 }
 
 use anyhow::{Context, Result};

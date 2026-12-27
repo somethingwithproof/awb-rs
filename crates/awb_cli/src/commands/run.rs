@@ -63,7 +63,7 @@ pub async fn run(args: RunArgs, cred_store: &dyn CredentialPort) -> Result<()> {
     super::emit_stdout_line("");
 
     // Before signing in, so that a bad file stops the run early.
-    let engine = super::load_rules(&args.rules_path).await?;
+    let (engine, _) = super::load_rules(&args.rules_path).await?;
     let titles = super::list::read_page_list(&args.pages_path, cat).await?;
 
     let (client, _password, account) = super::connect_authenticated_client(
@@ -173,6 +173,18 @@ async fn run_workflow<C: MediaWikiClient>(
         }
 
         let plan = engine.apply(&page);
+
+        if plan
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, Warning::ProtectedText))
+        {
+            let reason = "a rule would change a template or other protected text";
+            print_skipped(&pb, title, reason, cat);
+            skipped_count += 1;
+            pb.inc(1);
+            continue;
+        }
 
         if plan.new_wikitext == page.wikitext {
             pb.println(format!(

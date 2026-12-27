@@ -7,6 +7,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Warning {
     NoChange,
+    /// A rule would have changed text that rules must not change, such as a template.
+    /// No rule was applied.
+    ProtectedText,
     LargeChange {
         added: usize,
         removed: usize,

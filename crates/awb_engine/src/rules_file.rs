@@ -9,9 +9,16 @@ use awb_domain::rules::{Rule, RuleSet};
 use serde::Deserialize;
 use std::collections::HashSet;
 
-/// The engine hides templates from fixes, so the first would add a second
-/// `{{DEFAULTSORT}}` and the other has no effect.
-const UNUSABLE_FIXES: [&str; 2] = ["defaultsort_fix", "citation_formatting"];
+/// The other fixes can damage pages, or do nothing because the engine hides templates
+/// from them.
+const FIXES: [&str; 3] = [
+    "whitespace_cleanup",
+    "trailing_whitespace",
+    "heading_spacing",
+];
+
+/// The engine hides these from rules.
+const HIDDEN: [&str; 4] = ["{{", "<!--", "[[file:", "[[image:"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum RulesFileError {
@@ -19,10 +26,8 @@ pub enum RulesFileError {
     Syntax(#[from] toml::de::Error),
     #[error("there are no rules or fixes in it")]
     Empty,
-    #[error("unknown fix \"{0}\"")]
+    #[error("\"{0}\" is not a fix that can be used here. Use one of: {list}", list = FIXES.join(", "))]
     UnknownFix(String),
-    #[error("the fix \"{0}\" cannot be used, as it does not see the templates on a page")]
-    UnusableFix(String),
     #[error("rule {number}: {problem}")]
     Rule { number: usize, problem: String },
 }
@@ -56,14 +61,8 @@ pub fn parse(text: &str) -> Result<TransformEngine, RulesFileError> {
     if file.rules.is_empty() && file.fixes.is_empty() {
         return Err(RulesFileError::Empty);
     }
-    let registry = FixRegistry::with_defaults();
-    let known = registry.known_ids();
-    if let Some(id) = file.fixes.iter().find(|id| !known.contains(id.as_str())) {
+    if let Some(id) = file.fixes.iter().find(|id| !FIXES.contains(&id.as_str())) {
         return Err(RulesFileError::UnknownFix(id.clone()));
-    }
-
-    if let Some(id) = UNUSABLE_FIXES.iter().find(|id| file.fixes.contains(**id)) {
-        return Err(RulesFileError::UnusableFix(id.to_string()));
     }
 
     let mut rules = RuleSet::new();
@@ -80,7 +79,7 @@ pub fn parse(text: &str) -> Result<TransformEngine, RulesFileError> {
         new.comment_fragment = rule.comment;
         rules.add(new);
     }
-    TransformEngine::new(&rules, registry, file.fixes).map_err(|e| {
+    TransformEngine::new(&rules, FixRegistry::with_defaults(), file.fixes).map_err(|e| {
         let crate::transform::TransformError::InvalidRegex { rule_id, source } = e;
         let index = rules.rules.iter().position(|rule| rule.id == rule_id);
         RulesFileError::Rule {
@@ -90,17 +89,35 @@ pub fn parse(text: &str) -> Result<TransformEngine, RulesFileError> {
     })
 }
 
-/// Refuses rules that are valid but would damage pages.
+/// Refuses rules that are valid but would damage pages or never match.
 fn check(rule: &FileRule) -> Result<(), String> {
     if rule.find.is_empty() {
         return Err("\"find\" is empty".to_string());
+    }
+    let is_control = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if rule.find.contains(is_control) || rule.replace.contains(is_control) {
+        // TOML reads "\b" as a backspace.
+        return Err("it has a control character. Put patterns in single quotes".to_string());
+    }
+    let find = rule.find.replace('\\', "").to_lowercase();
+    if let Some(hidden) = HIDDEN.iter().find(|hidden| find.contains(**hidden)) {
+        return Err(format!(
+            "\"find\" has \"{hidden}\", but rules do not see templates, comments and files"
+        ));
     }
     if !rule.regex {
         return Ok(());
     }
     let regex = regex::Regex::new(&rule.find).map_err(|e| e.to_string())?;
-    if regex.is_match("") {
+    let parsed = regex_syntax::parse(&rule.find).map_err(|e| e.to_string())?;
+    if parsed.properties().minimum_len().unwrap_or(0) == 0 {
         return Err("\"find\" also matches empty text, so it would match everywhere".to_string());
+    }
+    let backslash = regex::Regex::new(r"\\[0-9]").expect("valid regex");
+    if backslash.is_match(&rule.replace) {
+        return Err(
+            "\"replace\" has a backslash before a number. Write $1 for a group".to_string(),
+        );
     }
     // An unknown group is replaced with nothing: "$1st" is the group "1st".
     let group = regex::Regex::new(r"\$(?:\$|\{([^}]*)\}|([0-9A-Za-z_]+))").expect("valid regex");
@@ -171,6 +188,30 @@ mod tests {
     }
 
     #[test]
+    fn test_rules_do_not_change_templates() {
+        let citations: String = (0..70).map(|n| format!("{{{{cite {n}}}}} ")).collect();
+        for (find, replace) in [("0", "1"), ("50", "60"), ("_", " "), ("N", "n")] {
+            let rules = format!("[[rules]]\nfind = '{find}'\nreplace = '{replace}'");
+            let plan = apply(&rules, &format!("{find}: {citations}"));
+            assert_eq!(plan.new_wikitext, format!("{replace}: {citations}"));
+        }
+    }
+
+    #[test]
+    fn test_rule_that_removes_a_template_is_not_applied() {
+        let rules = "[[rules]]\nfind = '<ref>[^<]*</ref>'\nreplace = ''\nregex = true";
+        let text = "a<ref>{{cite}}</ref>";
+        let plan = apply(rules, text);
+        assert_eq!(plan.new_wikitext, text);
+        assert!(plan.rules_applied.is_empty());
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| matches!(w, awb_domain::warnings::Warning::ProtectedText))
+        );
+    }
+
+    #[test]
     fn test_fixes_run_only_if_named() {
         let text = "teh   \nend";
         let rule = "[[rules]]\nfind = \"teh\"\nreplace = \"the\"";
@@ -189,16 +230,22 @@ mod tests {
         for (text, message) in [
             (String::new(), "no rules"),
             ("rules = 1".to_string(), "invalid type"),
-            ("fixes = [\"other\"]".to_string(), "unknown fix \"other\""),
-            (
-                "fixes = [\"defaultsort_fix\"]".to_string(),
-                "cannot be used",
-            ),
+            ("fixes = [\"other\"]".to_string(), "\"other\" is not a fix"),
+            ("fixes = [\"defaultsort_fix\"]".to_string(), "is not a fix"),
             (format!("{good}\nignorecase = true"), "unknown field"),
             ("[[rules]]\nfind = 'a'".to_string(), "missing field"),
             (rule("", "b"), "rule 1: \"find\" is empty"),
             (format!("{good}\n{}", rule("(", "b")), "rule 2: regex parse"),
             (rule("x*", "b"), "matches empty text"),
+            (rule(r"\b", "b"), "matches empty text"),
+            (rule(r"x*\b", "b"), "matches empty text"),
+            (rule(r"\{\{teh", "b"), "do not see templates"),
+            (rule(r"\[\[File:a", "b"), "do not see templates"),
+            (rule("(a)", r"\1"), "backslash"),
+            (
+                "[[rules]]\nfind = \"\\bteh\"\nreplace = 'the'".to_string(),
+                "control character",
+            ),
             (rule("(a)", "$2"), "group \"2\""),
             (rule("(a)", "$1st"), "group \"1st\""),
             (rule("(a)", "${name}"), "group \"name\""),

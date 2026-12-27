@@ -20,6 +20,7 @@ categories = ["text-processing", "parser-implementations"]
 awb_domain = { path = "../awb_domain" }
 regex = { workspace = true }
 fancy-regex = { workspace = true }
+regex-syntax = { workspace = true }
 similar = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

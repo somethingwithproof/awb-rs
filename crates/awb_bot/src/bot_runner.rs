@@ -61,6 +61,12 @@ pub enum BotError {
 
 const MESSAGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+fn has_protected_text_warning(plan: &EditPlan) -> bool {
+    plan.warnings
+        .iter()
+        .any(|warning| matches!(warning, Warning::ProtectedText))
+}
+
 /// Refusals in a row after which the run stops, as the reason is then hardly the page.
 const MAX_REFUSALS: usize = 3;
 
@@ -331,6 +337,9 @@ impl<C: MediaWikiClient> BotRunner<C> {
         // The text could not be read: a rule would replace the page.
         if page.wikitext.is_empty() {
             return Some("The page has no text".to_string());
+        }
+        if has_protected_text_warning(plan) {
+            return Some("A rule would change a template or other protected text".to_string());
         }
         if self.config.skip_no_change && plan.new_wikitext == page.wikitext {
             return Some("No changes needed".to_string());

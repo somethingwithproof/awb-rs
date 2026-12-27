@@ -186,12 +186,12 @@ throttle_policy = { min_edit_interval = 12, maxlag = 5, max_retries = 3, backoff
 `run` and `bot` also need `--pages`, a text file with one page title per line, and
 `--rules`, a TOML file with the changes to make. They stop before signing in if
 one of the files cannot be used. A `bot --checkpoint` file works only for the same
-wiki and a rules file of the same name, and a dry run needs its own checkpoint.
-Pages that are done are not opened again, even if you edit the rules.
+wiki and the same rules, so use a new one after you edit the rules. A dry run
+needs its own checkpoint too.
 
 ```toml
 # Optional. Put it above the rules.
-fixes = ["html_to_wikitext"]
+fixes = ["trailing_whitespace"]
 
 [[rules]]
 find = "recieve"
@@ -206,15 +206,27 @@ ignore_case = true
 ```
 
 Rules run in the order of the file, and match case unless `ignore_case` is set.
-With `regex`, `$1` or `${1}` inserts a group and `$$` is a dollar sign. Rules do
-not change templates, comments, file links, or text in `<nowiki>`, `<pre>`,
-`<code>`, `<syntaxhighlight>`, `<source>` and `<math>`. They do change link targets,
-web addresses and quotations, so check the result with `--dry-run` first.
+With `regex`, `$1` or `${1}` inserts a group and `$$` is a dollar sign. Put patterns
+in single quotes, as TOML reads `"\b"` as a backspace. Patterns that can match empty
+text, such as `^`, are refused, and so are very large ones.
 
-The fixes run after the rules, and only if you name them: `whitespace_cleanup`,
-`trailing_whitespace`, `heading_spacing`, `html_to_wikitext`, `category_sorting`,
-`duplicate_wikilink_removal` and `unicode_normalization`. `bot` and `run --batch`
-skip a page if only the first three would change it, as that is cosmetic.
+Rules do not see templates, comments, links to files, the names of references, or
+text in tags such as `<nowiki>`, `<pre>`, `<code>`, `<math>` and `<gallery>`. A page
+is skipped if a rule would remove one of them, for example a reference with a
+citation template. A template without its closing braces is not recognized.
+
+Rules do change link targets, web addresses and quotations, so check the result
+with `--dry-run` first. A rule such as `USA` to `USA (country)` matches its own
+result, so it adds more on each run.
+
+The fixes run after the rules, and only if you name them. They are cosmetic:
+`bot` and `run --batch` skip a page if nothing else would change.
+
+| Fix | Effect |
+| --- | --- |
+| `trailing_whitespace` | Removes spaces at the end of lines |
+| `whitespace_cleanup` | The same, and removes extra blank lines |
+| `heading_spacing` | Adds a blank line before headings |
 
 Both commands edit articles only. They skip pages with `{{nobots}}`, and pages
 with a `{{bots}}` template that excludes the signed-in account, `AWB` or

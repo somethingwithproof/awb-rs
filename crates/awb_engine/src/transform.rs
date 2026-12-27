@@ -205,15 +205,20 @@ impl TransformEngine {
             is_redirect: page.is_redirect,
         };
 
-        let (fixes_applied, fixed_text) =
+        let (mut fixes_applied, fixed_text) =
             self.fix_registry
                 .apply_all_returning_ids(&text, &ctx, &self.enabled_fixes);
         text = fixed_text;
 
-        // Unmask: restore protected regions. If unmask fails (sentinel
-        // missing/duplicated), it returns the original text (fail closed).
+        // Restore the protected regions. Leave the page alone if one was changed.
         masked.masked = text;
-        let final_text = masked.unmask();
+        let final_text = masked.try_unmask().unwrap_or_else(|| {
+            warnings.push(Warning::ProtectedText);
+            rules_applied.clear();
+            fixes_applied.clear();
+            summaries.clear();
+            page.wikitext.clone()
+        });
 
         // Compute diff
         let diff_ops = crate::diff_engine::compute_diff(&page.wikitext, &final_text);
