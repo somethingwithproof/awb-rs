@@ -452,7 +452,6 @@ impl<C: MediaWikiClient> BotRunner<C> {
                 minor: true,
                 bot: true,
                 base_revision: page.revision,
-                base_timestamp: edit_timestamp(page.timestamp),
                 start_timestamp: edit_timestamp(Utc::now()),
                 section: None,
             };
@@ -720,7 +719,6 @@ mod tests {
             if self.conflict_text.is_some() {
                 return Err(MwApiError::EditConflict {
                     base_rev: RevisionId(100),
-                    current_rev: RevisionId(101),
                 });
             }
             Ok(EditResponse {
@@ -1662,7 +1660,6 @@ mod tests {
                     // First attempt: return conflict
                     Err(MwApiError::EditConflict {
                         base_rev: RevisionId(100),
-                        current_rev: RevisionId(101),
                     })
                 } else {
                     // Second attempt: succeed
@@ -1774,7 +1771,6 @@ mod tests {
                 // Always return conflict
                 Err(MwApiError::EditConflict {
                     base_rev: RevisionId(100),
-                    current_rev: RevisionId(101),
                 })
             }
 

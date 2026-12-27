@@ -18,13 +18,49 @@ pub struct EditRequest {
     pub summary: String,
     pub minor: bool,
     pub bot: bool,
-    /// The revision that `text` was made from.
+    /// The revision that `text` was made from. There is no field for its timestamp: with
+    /// one, MediaWiki ignores conflicts with edits of the same account and with edits
+    /// made in the same second.
     pub base_revision: RevisionId,
-    /// Not sent. With a base timestamp, MediaWiki ignores conflicts with edits of the
-    /// same account and with edits made in the same second.
-    pub base_timestamp: String,
     pub start_timestamp: String,
     pub section: Option<u32>,
+}
+
+/// Finds the page, its latest revision and its wikitext in a `formatversion=2` answer to a
+/// query for one title. Text that cannot be read is an error, never an empty page: an
+/// edit made from it would replace the page.
+pub(crate) fn first_page(
+    resp: &serde_json::Value,
+) -> Result<(&serde_json::Value, &serde_json::Value, &str), MwApiError> {
+    let fail = |code: &str, info: &str| MwApiError::ApiError {
+        code: code.into(),
+        info: info.into(),
+    };
+    let is_set = |value: &serde_json::Value| value.as_bool() == Some(true);
+
+    let page = resp["query"]["pages"]
+        .get(0)
+        .ok_or_else(|| fail("nopage", "No page data returned"))?;
+    if is_set(&page["invalid"]) {
+        return Err(fail("invalidtitle", "The title is not valid"));
+    }
+    if is_set(&page["missing"]) {
+        return Err(fail("missingtitle", "The page does not exist"));
+    }
+    let rev = page["revisions"]
+        .get(0)
+        .ok_or_else(|| fail("norevisions", "No revisions returned for page"))?;
+    let slot = &rev["slots"]["main"];
+    if is_set(&slot["texthidden"]) {
+        return Err(fail("texthidden", "The text of the page is hidden"));
+    }
+    if slot["contentmodel"].as_str() != Some("wikitext") {
+        return Err(fail("notwikitext", "The page is not wikitext"));
+    }
+    let text = slot["content"]
+        .as_str()
+        .ok_or_else(|| fail("nocontent", "The wiki did not send the text of the page"))?;
+    Ok((page, rev, text))
 }
 
 /// Formats a time for an edit request. MediaWiki refuses fractions of a second.
@@ -240,6 +276,7 @@ impl MediaWikiClient for ReqwestMwClient {
             ("rvslots".to_string(), "main".to_string()),
             ("inprop".to_string(), "protection".to_string()),
             ("format".to_string(), "json".to_string()),
+            ("formatversion".to_string(), "2".to_string()),
             ("maxlag".to_string(), maxlag.to_string()),
         ];
 
@@ -254,6 +291,7 @@ impl MediaWikiClient for ReqwestMwClient {
                     ("rvslots", "main"),
                     ("inprop", "protection"),
                     ("format", "json"),
+                    ("formatversion", "2"),
                     ("maxlag", &maxlag.to_string()),
                 ]);
 
@@ -273,38 +311,28 @@ impl MediaWikiClient for ReqwestMwClient {
             return Err(MwApiError::ApiError { code, info });
         }
 
-        // Parse response
-        let pages = &resp["query"]["pages"];
-        let page = pages
-            .as_object()
-            .and_then(|m| m.values().next())
-            .ok_or_else(|| MwApiError::ApiError {
-                code: "nopage".into(),
-                info: "No page data returned".into(),
-            })?;
-
+        let (page, rev, wikitext) = first_page(&resp)?;
         let page_id = PageId(page["pageid"].as_u64().unwrap_or(0));
         let ns = Namespace(page["ns"].as_i64().unwrap_or(0) as i32);
         let page_title = page["title"].as_str().unwrap_or("").to_string();
 
-        let rev = page["revisions"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .ok_or_else(|| MwApiError::ApiError {
-                code: "norevisions".into(),
-                info: "No revisions returned for page".into(),
-            })?;
-        let revision = RevisionId(rev["revid"].as_u64().unwrap_or(0));
-        let timestamp_str = rev["timestamp"].as_str().unwrap_or("");
-        let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp_str)
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .unwrap_or_else(|_| chrono::Utc::now());
-        let wikitext = rev["slots"]["main"]["content"]
+        // An edit needs the revision, so do not make one up.
+        let incomplete = |what: &str| MwApiError::ApiError {
+            code: "incompleterevision".into(),
+            info: format!("The wiki sent no valid {what} for the page"),
+        };
+        let revision = rev["revid"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .map(RevisionId)
+            .ok_or_else(|| incomplete("revision number"))?;
+        let timestamp = rev["timestamp"]
             .as_str()
-            .unwrap_or("")
-            .to_string();
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .ok_or_else(|| incomplete("timestamp"))?
+            .to_utc();
 
-        let is_redirect = page.get("redirect").is_some();
+        let is_redirect = page["redirect"].as_bool().unwrap_or(false);
 
         let protection = {
             let mut info = ProtectionInfo::default();
@@ -346,7 +374,7 @@ impl MediaWikiClient for ReqwestMwClient {
             },
             revision,
             timestamp,
-            wikitext: wikitext.clone(),
+            wikitext: wikitext.to_string(),
             size_bytes: wikitext.len() as u64,
             is_redirect,
             protection,
@@ -362,6 +390,8 @@ impl MediaWikiClient for ReqwestMwClient {
 
         // Attempt edit with token refresh on badtoken (bounded: at most 1 refresh)
         let mut token_refreshed = false;
+        // An earlier try may have been saved although its answer got lost.
+        let answer_lost = std::sync::atomic::AtomicBool::new(false);
         loop {
             // Get or fetch CSRF token
             let csrf = {
@@ -406,21 +436,31 @@ impl MediaWikiClient for ReqwestMwClient {
                     let builder = self
                         .apply_auth(builder, "POST", self.api_url.as_str(), &params)
                         .await?;
-                    let http_resp = builder.send().await?;
-
-                    read_api_response(http_resp).await
+                    let answer = async { read_api_response(builder.send().await?).await }.await;
+                    if matches!(&answer, Err(e) if e.is_edit_outcome_unknown()) {
+                        answer_lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    answer
                 })
                 .await?;
+            let refused = |error: MwApiError| {
+                if answer_lost.load(std::sync::atomic::Ordering::Relaxed)
+                    && !error.is_account_failure()
+                {
+                    MwApiError::EditUnconfirmed(Box::new(error))
+                } else {
+                    error
+                }
+            };
 
             // Check errors
             if let Some(error) = resp.get("error") {
                 let code = error["code"].as_str().unwrap_or("unknown").to_string();
                 let info = error["info"].as_str().unwrap_or("").to_string();
                 return match code.as_str() {
-                    "editconflict" => Err(MwApiError::EditConflict {
-                        base_rev: awb_domain::types::RevisionId(0),
-                        current_rev: awb_domain::types::RevisionId(0),
-                    }),
+                    "editconflict" => Err(refused(MwApiError::EditConflict {
+                        base_rev: edit.base_revision,
+                    })),
                     "badtoken" => {
                         if !token_refreshed {
                             // Clear stale token and retry once with a fresh one
@@ -430,9 +470,9 @@ impl MediaWikiClient for ReqwestMwClient {
                             continue; // retry the outer loop
                         }
                         // Already refreshed once — fail
-                        Err(MwApiError::BadToken)
+                        Err(refused(MwApiError::BadToken))
                     }
-                    _ => Err(MwApiError::ApiError { code, info }),
+                    _ => Err(refused(MwApiError::ApiError { code, info })),
                 };
             }
 
@@ -440,10 +480,10 @@ impl MediaWikiClient for ReqwestMwClient {
             let edit_resp = &resp["edit"];
             let result = edit_resp["result"].as_str().unwrap_or("").to_string();
             if result != "Success" {
-                return Err(MwApiError::ApiError {
+                return Err(refused(MwApiError::ApiError {
                     code: "notsaved".into(),
                     info: format!("The wiki did not save the edit: {edit_resp}"),
-                });
+                }));
             }
             return Ok(EditResponse {
                 result,
@@ -870,7 +910,6 @@ mod tests {
             minor: true,
             bot: true,
             base_revision: RevisionId(1),
-            base_timestamp: "2024-01-01T00:00:00Z".to_string(),
             start_timestamp: "2024-01-01T00:01:00Z".to_string(),
             section: Some(1),
         };

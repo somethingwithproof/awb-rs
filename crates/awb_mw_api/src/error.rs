@@ -25,11 +25,11 @@ pub enum MwApiError {
     #[error("Service unavailable (503)")]
     ServiceUnavailable,
 
-    #[error("Edit conflict: base={base_rev:?}, current={current_rev:?}")]
-    EditConflict {
-        base_rev: RevisionId,
-        current_rev: RevisionId,
-    },
+    #[error("Edit conflict: the same text has changed since revision {}", base_rev.0)]
+    EditConflict { base_rev: RevisionId },
+
+    #[error("An answer from the wiki was lost, so the edit may have been saved. Then: {0}")]
+    EditUnconfirmed(Box<MwApiError>),
 
     #[error("Token expired, refresh needed")]
     BadToken,
@@ -79,7 +79,8 @@ impl MwApiError {
             | Self::ServiceUnavailable
             | Self::Deserialize(_)
             | Self::Network(_)
-            | Self::Timeout(_) => true,
+            | Self::Timeout(_)
+            | Self::EditUnconfirmed(_) => true,
             Self::ApiError { code, .. } => code.starts_with("internal_api_error"),
             _ => false,
         }

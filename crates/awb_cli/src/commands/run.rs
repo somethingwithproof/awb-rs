@@ -110,16 +110,17 @@ async fn run_workflow<C: MediaWikiClient>(
 
     for title in titles {
         if unattended && saved_count + unconfirmed_count >= args.max_edits {
-            pb.println(format!(
-                "Stopping: maximum edits reached ({})",
-                args.max_edits
-            ));
+            print_above(
+                &pb,
+                format!("Stopping: maximum edits reached ({})", args.max_edits),
+            );
             break;
         }
         if unattended && refusals_in_a_row >= MAX_REFUSALS {
-            pb.println(format!(
-                "Stopping: the wiki refused {MAX_REFUSALS} edits in a row"
-            ));
+            print_above(
+                &pb,
+                format!("Stopping: the wiki refused {MAX_REFUSALS} edits in a row"),
+            );
             break;
         }
         // People report problems on the talk page of the account.
@@ -128,7 +129,7 @@ async fn run_workflow<C: MediaWikiClient>(
             && messages_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
         {
             if client.has_new_messages().await? {
-                pb.println("Stopping: the account has new talk page messages");
+                print_above(&pb, "Stopping: the account has new talk page messages");
                 break;
             }
             messages_checked = Some(Instant::now());
@@ -142,17 +143,20 @@ async fn run_workflow<C: MediaWikiClient>(
             // Going on to the next page would ask again sooner than allowed.
             Err(e) if e.is_server_delay() => return Err(e.into()),
             Err(e) => {
-                pb.println(format!(
-                    "  {} {}",
-                    style("✗").red(),
-                    fmt2(
-                        cat.msg_failed_fetch_page,
-                        "page",
-                        &title.display,
-                        "error",
-                        &e.to_string()
-                    )
-                ));
+                print_above(
+                    &pb,
+                    format!(
+                        "  {} {}",
+                        style("✗").red(),
+                        fmt2(
+                            cat.msg_failed_fetch_page,
+                            "page",
+                            &title.display,
+                            "error",
+                            &e.to_string()
+                        )
+                    ),
+                );
                 skipped_count += 1;
                 pb.inc(1);
                 continue;
@@ -187,11 +191,14 @@ async fn run_workflow<C: MediaWikiClient>(
         }
 
         if plan.new_wikitext == page.wikitext {
-            pb.println(format!(
-                "  {} {}",
-                style("→").dim(),
-                fmt1(cat.msg_no_changes, "page", &title.display)
-            ));
+            print_above(
+                &pb,
+                format!(
+                    "  {} {}",
+                    style("→").dim(),
+                    fmt1(cat.msg_no_changes, "page", &title.display)
+                ),
+            );
             skipped_count += 1;
             pb.inc(1);
             continue;
@@ -200,21 +207,24 @@ async fn run_workflow<C: MediaWikiClient>(
         let unified_diff = to_unified(&plan.diff_ops, 3);
 
         // Show diff
-        pb.println(format!(
-            "\n{}",
-            style(fmt1(cat.msg_diff_for, "page", &title.display)).bold()
-        ));
-        pb.println(style("─".repeat(60)).dim().to_string());
+        print_above(
+            &pb,
+            format!(
+                "\n{}",
+                style(fmt1(cat.msg_diff_for, "page", &title.display)).bold()
+            ),
+        );
+        print_above(&pb, style("─".repeat(60)).dim().to_string());
         for line in unified_diff.lines() {
             if line.starts_with('+') {
-                pb.println(style(line).green().to_string());
+                print_above(&pb, style(line).green().to_string());
             } else if line.starts_with('-') {
-                pb.println(style(line).red().to_string());
+                print_above(&pb, style(line).red().to_string());
             } else {
-                pb.println(line);
+                print_above(&pb, line);
             }
         }
-        pb.println(style("─".repeat(60)).dim().to_string());
+        print_above(&pb, style("─".repeat(60)).dim().to_string());
 
         let unwanted = plan.warnings.iter().find_map(|warning| match warning {
             Warning::LargeChange { added, removed, .. } if !args.allow_large_changes => Some(
@@ -237,18 +247,16 @@ async fn run_workflow<C: MediaWikiClient>(
 
         // Decide action
         let should_save = if args.dry_run {
-            pb.println(format!(
-                "  {} {}\n",
-                style("ℹ").cyan(),
-                cat.msg_dry_run_skip
-            ));
+            print_above(
+                &pb,
+                format!("  {} {}\n", style("ℹ").cyan(), cat.msg_dry_run_skip),
+            );
             false
         } else if args.batch {
-            pb.println(format!(
-                "  {} {}\n",
-                style("✓").green(),
-                cat.msg_batch_autosave
-            ));
+            print_above(
+                &pb,
+                format!("  {} {}\n", style("✓").green(), cat.msg_batch_autosave),
+            );
             true
         } else {
             // Interactive mode
@@ -265,15 +273,18 @@ async fn run_workflow<C: MediaWikiClient>(
                 1 => false, // Skip
                 2 => {
                     // Stop
-                    pb.println(format!("\n{}", style(cat.msg_stopped_by_user).yellow()));
+                    print_above(
+                        &pb,
+                        format!("\n{}", style(cat.msg_stopped_by_user).yellow()),
+                    );
                     break;
                 }
                 _ => false,
             }
         };
 
-        // The wiki reports no conflict with edits of the same account, and the answer
-        // may have taken a while.
+        // The answer may have taken a while. The wiki would merge changes to other parts
+        // of the page, but then the saved text is not the one that was shown.
         if should_save && !args.batch && !is_current(client, title, &page).await? {
             print_skipped(&pb, title, "the page has changed in the meantime", cat);
             skipped_count += 1;
@@ -289,24 +300,26 @@ async fn run_workflow<C: MediaWikiClient>(
                 minor: true,
                 bot: true,
                 base_revision: page.revision,
-                base_timestamp: edit_timestamp(page.timestamp),
                 start_timestamp: edit_timestamp(Utc::now()),
                 section: None,
             };
 
             match client.edit_page(&edit_request).await {
                 Ok(response) => {
-                    pb.println(format!(
-                        "  {} {}",
-                        style("✓").green().bold(),
-                        fmt2(
-                            cat.msg_saved_page,
-                            "page",
-                            &title.display,
-                            "rev",
-                            &response.new_revid.unwrap_or(0).to_string()
-                        )
-                    ));
+                    print_above(
+                        &pb,
+                        format!(
+                            "  {} {}",
+                            style("✓").green().bold(),
+                            fmt2(
+                                cat.msg_saved_page,
+                                "page",
+                                &title.display,
+                                "rev",
+                                &response.new_revid.unwrap_or(0).to_string()
+                            )
+                        ),
+                    );
                     saved_count += 1;
                     refusals_in_a_row = 0;
                 }
@@ -317,26 +330,32 @@ async fn run_workflow<C: MediaWikiClient>(
                     } else if !e.is_page_failure() {
                         refusals_in_a_row += 1;
                     }
-                    pb.println(format!(
-                        "  {} {}",
-                        style("✗").red(),
-                        fmt2(
-                            cat.msg_failed_save_page,
-                            "page",
-                            &title.display,
-                            "error",
-                            &e.to_string()
-                        )
-                    ));
+                    print_above(
+                        &pb,
+                        format!(
+                            "  {} {}",
+                            style("✗").red(),
+                            fmt2(
+                                cat.msg_failed_save_page,
+                                "page",
+                                &title.display,
+                                "error",
+                                &e.to_string()
+                            )
+                        ),
+                    );
                     skipped_count += 1;
                 }
             }
         } else {
-            pb.println(format!(
-                "  {} {}\n",
-                style("→").yellow(),
-                fmt1(cat.msg_skipped_page, "page", &title.display)
-            ));
+            print_above(
+                &pb,
+                format!(
+                    "  {} {}\n",
+                    style("→").yellow(),
+                    fmt1(cat.msg_skipped_page, "page", &title.display)
+                ),
+            );
             skipped_count += 1;
         }
 
@@ -371,12 +390,21 @@ async fn is_current<C: MediaWikiClient>(
     }
 }
 
+/// Prints a line above the progress bar. `ProgressBar::println` prints nothing if the
+/// output is a file or a pipe.
+fn print_above(pb: &ProgressBar, line: impl std::fmt::Display) {
+    pb.suspend(|| super::emit_stdout_line(&line.to_string()));
+}
+
 fn print_skipped(pb: &ProgressBar, title: &Title, reason: &str, cat: &Catalog) {
-    pb.println(format!(
-        "  {} {} ({reason})",
-        style("→").yellow(),
-        fmt1(cat.msg_skipped_page, "page", &title.display)
-    ));
+    print_above(
+        pb,
+        format!(
+            "  {} {} ({reason})",
+            style("→").yellow(),
+            fmt1(cat.msg_skipped_page, "page", &title.display)
+        ),
+    );
 }
 
 #[cfg(test)]

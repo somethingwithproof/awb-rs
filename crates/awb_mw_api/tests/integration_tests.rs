@@ -3,7 +3,7 @@
 
 use awb_domain::profile::ThrottlePolicy;
 use awb_domain::types::*;
-use awb_mw_api::client::{EditRequest, MediaWikiClient, ReqwestMwClient};
+use awb_mw_api::client::{EditRequest, EditResponse, MediaWikiClient, ReqwestMwClient};
 use awb_mw_api::error::MwApiError;
 use awb_mw_api::oauth::{OAuth2Config, oauth2_exchange_code, oauth2_refresh_token};
 use std::time::Duration;
@@ -139,10 +139,11 @@ async fn test_get_page() {
     Mock::given(method("GET"))
         .and(query_param("action", "query"))
         .and(query_param("prop", "revisions|info|pageprops"))
+        .and(query_param("formatversion", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "query": {
-                "pages": {
-                    "12345": {
+                "pages": [
+                    {
                         "pageid": 12345,
                         "ns": 0,
                         "title": "Test Page",
@@ -151,6 +152,8 @@ async fn test_get_page() {
                             "timestamp": "2024-01-15T10:30:00Z",
                             "slots": {
                                 "main": {
+                                    "contentmodel": "wikitext",
+                                    "contentformat": "text/x-wiki",
                                     "content": "This is test content"
                                 }
                             }
@@ -165,7 +168,7 @@ async fn test_get_page() {
                             "wikibase_item": "Q12345"
                         }
                     }
-                }
+                ]
             }
         })))
         .mount(&mock_server)
@@ -188,37 +191,138 @@ async fn test_get_page() {
     assert_eq!(page.properties.wikibase_item, Some("Q12345".to_string()));
 }
 
-#[tokio::test]
-async fn test_get_page_missing() {
-    let mock_server = MockServer::start().await;
-
+/// Answers a request for a page with `change` made to a complete `formatversion=2` page.
+async fn read_page(change: impl Fn(&mut serde_json::Value)) -> Result<PageContent, MwApiError> {
+    let mut page = serde_json::json!({
+        "pageid": 1, "ns": 0, "title": "Test Page",
+        "revisions": [{
+            "revid": 2, "timestamp": "2024-01-15T10:30:00Z",
+            "slots": {"main": {"contentmodel": "wikitext", "content": "text"}}
+        }]
+    });
+    change(&mut page);
+    let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(query_param("action", "query"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "query": {
-                "pages": {
-                    "-1": {
-                        "ns": 0,
-                        "title": "Missing Page",
-                        "missing": ""
-                    }
-                }
-            }
-        })))
-        .mount(&mock_server)
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"query": {"pages": [page]}})),
+        )
+        .mount(&server)
         .await;
+    create_test_client(&server.uri())
+        .get_page(&Title::new(Namespace(0), "Test Page"))
+        .await
+}
 
-    let client = create_test_client(&mock_server.uri());
-    let title = Title {
-        namespace: Namespace(0),
-        name: "Missing Page".to_string(),
-        display: "Missing Page".to_string(),
+#[tokio::test]
+async fn test_get_page_refuses_text_it_cannot_read() {
+    use serde_json::{Value, json};
+    type Change = fn(&mut Value);
+    let cases: [(&str, Change); 10] = [
+        ("missingtitle", |p| {
+            *p = json!({"ns": 0, "title": "Test Page", "missing": true});
+        }),
+        ("invalidtitle", |p| {
+            *p = json!({"title": "<", "invalidreason": "x", "invalid": true});
+        }),
+        ("norevisions", |p| p["revisions"] = json!([])),
+        ("texthidden", |p| {
+            p["revisions"][0]["slots"]["main"] = json!({"texthidden": true});
+        }),
+        ("notwikitext", |p| {
+            p["revisions"][0]["slots"]["main"]["contentmodel"] = json!("javascript");
+        }),
+        ("nocontent", |p| {
+            p["revisions"][0]["slots"]["main"] =
+                json!({"contentmodel": "wikitext", "textmissing": true});
+        }),
+        // The answer of the older format.
+        ("nocontent", |p| {
+            p["revisions"][0]["slots"]["main"] = json!({"contentmodel": "wikitext", "*": "text"});
+        }),
+        ("incompleterevision", |p| {
+            p["revisions"][0]["timestamp"] = json!("yesterday");
+        }),
+        ("incompleterevision", |p| {
+            p["revisions"][0]["timestamp"] = Value::Null;
+        }),
+        ("incompleterevision", |p| {
+            p["revisions"][0]["revid"] = json!(0);
+        }),
+    ];
+    for (expected, change) in cases {
+        match read_page(change).await {
+            Err(MwApiError::ApiError { code, .. }) => assert_eq!(code, expected),
+            other => panic!("{expected}: {:?}", other.map(|p| p.wikitext)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_get_page_reads_empty_pages_and_redirects() {
+    let page = read_page(|p| {
+        p["revisions"][0]["slots"]["main"]["content"] = "".into();
+        p["redirect"] = true.into();
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(page.wikitext, "");
+    assert!(page.is_redirect);
+    assert!(!read_page(|_| ()).await.unwrap().is_redirect);
+}
+
+/// Sends an edit whose first answer is lost, and answers the second try with `body`.
+async fn edit_after_a_lost_answer(body: serde_json::Value) -> Result<EditResponse, MwApiError> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query": {"tokens": {"csrftoken": "token+"}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let edit = EditRequest {
+        title: Title::new(Namespace(0), "Test Page"),
+        text: "text".to_string(),
+        summary: "summary".to_string(),
+        minor: true,
+        bot: true,
+        base_revision: RevisionId(1),
+        start_timestamp: "2024-01-15T10:31:00Z".to_string(),
+        section: None,
     };
-    let result = client.get_page(&title).await;
+    single_retry_client(&server.uri()).edit_page(&edit).await
+}
 
-    // The current implementation will try to parse the page even if missing
-    // This test verifies that it handles missing pages gracefully
-    assert!(result.is_ok() || result.is_err());
+#[tokio::test]
+async fn test_edit_page_refused_after_a_lost_answer_may_be_saved() {
+    use serde_json::json;
+    for body in [
+        json!({"error": {"code": "editconflict", "info": "x"}}),
+        json!({"error": {"code": "protectedpage", "info": "x"}}),
+        json!({"edit": {"result": "Failure"}}),
+    ] {
+        let error = edit_after_a_lost_answer(body).await.unwrap_err();
+        assert!(error.is_edit_outcome_unknown(), "{error}");
+    }
+
+    let error = edit_after_a_lost_answer(json!({"error": {"code": "blocked", "info": "x"}}))
+        .await
+        .unwrap_err();
+    assert!(error.is_account_failure(), "{error}");
+
+    let saved = edit_after_a_lost_answer(json!({"edit": {"result": "Success", "nochange": true}}));
+    assert!(saved.await.is_ok());
 }
 
 #[tokio::test]
@@ -270,7 +374,6 @@ async fn test_edit_page_success() {
         minor: false,
         bot: true,
         base_revision: RevisionId(98765),
-        base_timestamp: "2024-01-15T10:30:00Z".to_string(),
         start_timestamp: "2024-01-15T10:31:00Z".to_string(),
         section: None,
     };
@@ -326,7 +429,6 @@ async fn test_edit_page_conflict() {
         minor: false,
         bot: true,
         base_revision: RevisionId(98765),
-        base_timestamp: "2024-01-15T10:30:00Z".to_string(),
         start_timestamp: "2024-01-15T10:31:00Z".to_string(),
         section: None,
     };
@@ -501,10 +603,13 @@ async fn mount_lagged_once(server: &MockServer, verb: &str, body: serde_json::Va
 #[tokio::test]
 async fn test_get_page_retries_maxlag() {
     let server = MockServer::start().await;
-    let body = serde_json::json!({"query": {"pages": {"1": {
+    let body = serde_json::json!({"query": {"pages": [{
         "pageid": 1, "ns": 0, "title": "Test Page",
-        "revisions": [{"revid": 2, "timestamp": "2024-01-15T10:30:00Z"}]
-    }}}});
+        "revisions": [{
+            "revid": 2, "timestamp": "2024-01-15T10:30:00Z",
+            "slots": {"main": {"contentmodel": "wikitext", "content": "text"}}
+        }]
+    }]}});
     mount_lagged_once(&server, "GET", body).await;
 
     let title = Title::new(Namespace(0), "Test Page");
@@ -535,7 +640,6 @@ async fn test_edit_page_retries_maxlag() {
         minor: true,
         bot: true,
         base_revision: RevisionId(98765),
-        base_timestamp: "2024-01-15T10:30:00Z".to_string(),
         start_timestamp: "2024-01-15T10:31:00Z".to_string(),
         section: None,
     };
@@ -800,7 +904,6 @@ async fn test_edit_page_reports_refused_edits() {
             minor: true,
             bot: true,
             base_revision: RevisionId(1),
-            base_timestamp: "2024-01-15T10:30:00Z".to_string(),
             start_timestamp: "2024-01-15T10:31:00Z".to_string(),
             section: None,
         };

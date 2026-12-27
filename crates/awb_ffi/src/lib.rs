@@ -336,7 +336,6 @@ pub fn save_page(
         minor: true,
         bot: true,
         base_revision: RevisionId(base_revision),
-        base_timestamp: String::new(),
         start_timestamp: edit_timestamp(chrono::Utc::now()),
         section: None,
     };

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Thomas Vincent <thomasvincent@gmail.com>
 // SPDX-License-Identifier: MIT
 
+use crate::client::first_page;
 use crate::error::MwApiError;
 use url::Url;
 
@@ -44,6 +45,7 @@ pub async fn fetch_typo_fix_rules(
         ("rvprop", "content"),
         ("rvslots", "main"),
         ("format", "json"),
+        ("formatversion", "2"),
     ];
 
     let resp: serde_json::Value = client
@@ -61,41 +63,7 @@ pub async fn fetch_typo_fix_rules(
         return Err(MwApiError::ApiError { code, info });
     }
 
-    // Parse response
-    let pages = &resp["query"]["pages"];
-    let page = pages
-        .as_object()
-        .and_then(|m| m.values().next())
-        .ok_or_else(|| MwApiError::ApiError {
-            code: "nopage".into(),
-            info: "No page data returned".into(),
-        })?;
-
-    // Check if page exists
-    if page.get("missing").is_some() {
-        return Err(MwApiError::ApiError {
-            code: "missingtitle".into(),
-            info: format!("Page '{}' does not exist", page_title),
-        });
-    }
-
-    // Extract wikitext
-    let rev = page["revisions"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .ok_or_else(|| MwApiError::ApiError {
-            code: "norevisions".into(),
-            info: "No revisions returned for page".into(),
-        })?;
-    let wikitext = rev["slots"]["main"]["content"]
-        .as_str()
-        .ok_or_else(|| MwApiError::ApiError {
-            code: "nocontent".into(),
-            info: "No content in page revision".into(),
-        })?
-        .to_string();
-
-    Ok(wikitext)
+    Ok(first_page(&resp)?.2.to_string())
 }
 
 #[cfg(test)]
@@ -110,19 +78,20 @@ mod tests {
 
         let mock_response = serde_json::json!({
             "query": {
-                "pages": {
-                    "12345": {
+                "pages": [
+                    {
                         "pageid": 12345,
                         "title": "Wikipedia:AutoWikiBrowser/Typos",
                         "revisions": [{
                             "slots": {
                                 "main": {
+                                    "contentmodel": "wikitext",
                                     "content": "<Typo find=\"\\bcolour\\b\" replace=\"color\" />"
                                 }
                             }
                         }]
                     }
-                }
+                ]
             }
         });
 
@@ -151,12 +120,12 @@ mod tests {
 
         let mock_response = serde_json::json!({
             "query": {
-                "pages": {
-                    "-1": {
+                "pages": [
+                    {
                         "missing": true,
                         "title": "Wikipedia:AutoWikiBrowser/NonExistent"
                     }
-                }
+                ]
             }
         });
 
@@ -219,19 +188,20 @@ mod tests {
 
         let mock_response = serde_json::json!({
             "query": {
-                "pages": {
-                    "12345": {
+                "pages": [
+                    {
                         "pageid": 12345,
                         "title": "Wikipedia:AutoWikiBrowser/Typos",
                         "revisions": [{
                             "slots": {
                                 "main": {
+                                    "contentmodel": "wikitext",
                                     "content": "\\bcolour\\b\tcolor\n\\bcentre\\b\tcenter"
                                 }
                             }
                         }]
                     }
-                }
+                ]
             }
         });
 
