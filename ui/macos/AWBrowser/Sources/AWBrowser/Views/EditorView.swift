@@ -98,6 +98,13 @@ struct EditorView: View {
 
                     Spacer()
 
+                    if page == nil {
+                        Button("Reload") {
+                            Task { await loadPage() }
+                        }
+                        .disabled(isLoading)
+                    }
+
                     Button("Open in Browser") {
                         openInBrowser()
                     }
