@@ -152,6 +152,14 @@ mod tests {
     use super::*;
     use url::Url;
 
+    fn random_password() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        std::hash::RandomState::new()
+            .build_hasher()
+            .finish()
+            .to_string()
+    }
+
     #[test]
     fn test_require_https_except_for_this_computer() {
         for ok in [
@@ -174,7 +182,7 @@ mod tests {
     #[tokio::test]
     async fn test_login_refuses_clear_text() {
         let wiki = Url::parse("http://wiki.invalid/w/api.php").unwrap();
-        let err = login_bot_password(&Client::new(), &wiki, "TestBot", "testpass")
+        let err = login_bot_password(&Client::new(), &wiki, "TestBot", &random_password())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("does not use https"), "{err}");

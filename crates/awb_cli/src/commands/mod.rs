@@ -201,6 +201,14 @@ pub(crate) mod test_support {
         std::env::var("AWB_TEST_CRED").unwrap_or_default()
     }
 
+    pub(crate) fn random_password() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        std::hash::RandomState::new()
+            .build_hasher()
+            .finish()
+            .to_string()
+    }
+
     pub(crate) fn write_test_profile(path: &Path, id: &str, wiki: &Url) {
         let store = TomlConfigStore::new(path);
         let profile = Profile {
@@ -466,9 +474,9 @@ mod tests {
         let saved_for = Url::parse("http://127.0.0.1:9/w/api.php").unwrap();
         let other = Url::parse("http://127.0.0.2:9/w/api.php").unwrap();
         let store = InMemoryCredentialStore::new();
-        store.set_password("default", "old entry").unwrap();
         // Not empty, so that the checks below can find it in a message.
-        let password = format!("marker-{}", std::process::id());
+        let password = test_support::random_password();
+        store.set_password("default", &password).unwrap();
         save_login(&store, "default", &saved_for, "TestBot@bot", &password).expect("save login");
         assert!(store.get_password("default").is_err(), "old entry removed");
 

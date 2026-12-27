@@ -725,6 +725,14 @@ async fn test_oauth2_token_request_does_not_follow_redirects() {
         .expect_err("a redirect is not a token");
 }
 
+fn random_password() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    std::hash::RandomState::new()
+        .build_hasher()
+        .finish()
+        .to_string()
+}
+
 #[tokio::test]
 async fn test_redirects_are_not_followed() {
     for status in [301, 302, 307, 308] {
@@ -743,7 +751,9 @@ async fn test_redirects_are_not_followed() {
             .await;
         let client = create_test_client(&wiki.uri());
 
-        let login = client.login_bot_password("TestBot", "testpass").await;
+        let login = client
+            .login_bot_password("TestBot", &random_password())
+            .await;
         let page = client.get_page(&Title::new(Namespace::MAIN, "Page")).await;
 
         for err in [login.unwrap_err(), page.unwrap_err()] {
