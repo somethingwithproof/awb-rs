@@ -141,7 +141,7 @@ pub async fn authorize(
     // Validate profile name to prevent path traversal
     validate_profile_name(&profile, cat)?;
 
-    super::require_https(&wiki)?;
+    awb_mw_api::auth::require_https(&wiki)?;
 
     super::emit_stdout_line(&fmt1(cat.msg_oauth2_start, "wiki", wiki.as_str()));
 

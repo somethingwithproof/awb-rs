@@ -191,11 +191,13 @@ impl MediaWikiClient for ReqwestMwClient {
     }
 
     async fn login_oauth1(&self, config: OAuth1Config) -> Result<(), MwApiError> {
+        crate::auth::require_https(&self.api_url)?;
         *self.auth_state.write().await = AuthState::OAuth1 { config };
         Ok(())
     }
 
     async fn login_oauth2(&self, session: OAuthSession) -> Result<(), MwApiError> {
+        crate::auth::require_https(&self.api_url)?;
         if !session.is_valid() {
             return Err(MwApiError::AuthError {
                 reason: "OAuth2 session is invalid or expired".into(),

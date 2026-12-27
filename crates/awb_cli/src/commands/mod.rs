@@ -59,20 +59,6 @@ pub(crate) async fn authenticate_client<C: MediaWikiClient>(
     Ok(())
 }
 
-/// Refuses to send secrets in clear text, except to this computer.
-pub(crate) fn require_https(wiki: &Url) -> Result<()> {
-    let local = match wiki.host() {
-        Some(url::Host::Domain(name)) => name == "localhost",
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    if wiki.scheme() != "https" && !local {
-        anyhow::bail!("{wiki} does not use https, so secrets would be readable in transit");
-    }
-    Ok(())
-}
-
 /// A bot password with the wiki and account it belongs to, kept in one keyring entry.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedLogin {
@@ -148,7 +134,7 @@ pub(crate) async fn connect_authenticated_client(
         );
     }
 
-    require_https(wiki)?;
+    awb_mw_api::auth::require_https(wiki)?;
 
     // Get credentials
     let username = bot_password_username(&profile.auth_method, cat)?;
@@ -466,25 +452,6 @@ mod tests {
             .err()
             .expect("must refuse to send the password");
         assert!(err.to_string().contains("does not match"), "{err:#}");
-    }
-
-    #[test]
-    fn test_require_https_except_for_this_computer() {
-        for ok in [
-            "https://wiki.example/w/api.php",
-            "http://localhost:8080/api.php",
-            "http://127.0.0.1/api.php",
-            "http://[::1]/api.php",
-        ] {
-            require_https(&Url::parse(ok).unwrap()).expect(ok);
-        }
-        for bad in [
-            "http://wiki.example/w/api.php",
-            "http://localhost.example/api.php",
-            "http://192.168.1.2/api.php",
-        ] {
-            assert!(require_https(&Url::parse(bad).unwrap()).is_err(), "{bad}");
-        }
     }
 
     #[tokio::test]

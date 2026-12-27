@@ -41,6 +41,22 @@ struct Tokens {
     csrf_token: Option<String>,
 }
 
+/// Refuses to send secrets in clear text, except to this computer.
+pub fn require_https(wiki: &url::Url) -> Result<(), MwApiError> {
+    let local = match wiki.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if wiki.scheme() != "https" && !local {
+        return Err(MwApiError::AuthError {
+            reason: format!("{wiki} does not use https, so secrets would be readable in transit"),
+        });
+    }
+    Ok(())
+}
+
 /// Turns a redirect into an error. Clients that send credentials do not follow
 /// redirects, because the request could end up at another host.
 pub(crate) fn refuse_redirect(resp: reqwest::Response) -> Result<reqwest::Response, MwApiError> {
@@ -81,6 +97,7 @@ pub async fn login_bot_password(
     username: &str,
     password: &str,
 ) -> Result<(), MwApiError> {
+    require_https(api_url)?;
     let token = fetch_login_token(client, api_url).await?;
 
     let resp = client
@@ -128,4 +145,38 @@ pub async fn fetch_csrf_token(client: &Client, api_url: &url::Url) -> Result<Str
         .ok_or_else(|| MwApiError::AuthError {
             reason: "No CSRF token returned".into(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use url::Url;
+
+    #[test]
+    fn test_require_https_except_for_this_computer() {
+        for ok in [
+            "https://wiki.example/w/api.php",
+            "http://localhost:8080/api.php",
+            "http://127.0.0.1/api.php",
+            "http://[::1]/api.php",
+        ] {
+            require_https(&Url::parse(ok).unwrap()).expect(ok);
+        }
+        for bad in [
+            "http://wiki.example/w/api.php",
+            "http://localhost.example/api.php",
+            "http://192.168.1.2/api.php",
+        ] {
+            assert!(require_https(&Url::parse(bad).unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_login_refuses_clear_text() {
+        let wiki = Url::parse("http://wiki.invalid/w/api.php").unwrap();
+        let err = login_bot_password(&Client::new(), &wiki, "TestBot", "testpass")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not use https"), "{err}");
+    }
 }

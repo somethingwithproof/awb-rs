@@ -20,7 +20,7 @@ fn print_login_header(wiki: &Url, username: &str, profile: &str, cat: &Catalog) 
 pub async fn run(wiki: Url, username: String, profile: String, locale: Locale) -> Result<()> {
     let cat = locale.catalog();
     print_login_header(&wiki, &username, &profile, cat);
-    super::require_https(&wiki)?;
+    awb_mw_api::auth::require_https(&wiki)?;
 
     // Prompt for password
     let password = Password::new()
