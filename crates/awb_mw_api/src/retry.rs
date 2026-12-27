@@ -7,6 +7,11 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::warn;
 
+/// Longest server-requested delay (`Retry-After`) that is waited out. A longer
+/// one ends the operation with an error: retrying sooner than the server asked
+/// is not an option.
+pub const MAX_SERVER_DELAY_SECS: u64 = 300;
+
 pub struct RetryPolicy {
     pub max_retries: u32,
     pub base_delay: Duration,
@@ -33,26 +38,37 @@ impl RetryPolicy {
         loop {
             match op().await {
                 Ok(val) => return Ok(val),
-                Err(e) if e.is_retryable() && attempt < self.max_retries => {
+                Err(e) => {
+                    // Honor server-requested retry_after for MaxLag and RateLimited
+                    let server_secs = match &e {
+                        MwApiError::MaxLag { retry_after } => *retry_after,
+                        MwApiError::RateLimited { retry_after } => *retry_after,
+                        _ => 0,
+                    };
+                    // Checked even with no retries left, so that callers stop too.
+                    if server_secs > MAX_SERVER_DELAY_SECS {
+                        return Err(MwApiError::RetryAfterTooLong {
+                            cause: Box::new(e),
+                            limit: MAX_SERVER_DELAY_SECS,
+                        });
+                    }
+                    if !e.is_retryable() || attempt >= self.max_retries {
+                        return Err(e);
+                    }
+
                     let internal_secs = self.base_delay.as_secs_f64() * 2f64.powi(attempt as i32);
                     let internal_delay = internal_secs.min(self.max_delay.as_secs_f64());
 
-                    // Honor server-requested retry_after for MaxLag and RateLimited
-                    let server_delay = match &e {
-                        MwApiError::MaxLag { retry_after } => *retry_after as f64,
-                        MwApiError::RateLimited { retry_after } => *retry_after as f64,
-                        _ => 0.0,
-                    };
-
-                    let effective_delay = internal_delay.max(server_delay);
+                    let effective_delay = internal_delay.max(server_secs as f64);
                     let jitter = rand_jitter();
-                    let delay = Duration::from_secs_f64(effective_delay + jitter);
+                    // `max_delay` is caller-supplied and may not survive the f64 round trip.
+                    let delay = Duration::try_from_secs_f64(effective_delay + jitter)
+                        .unwrap_or(self.max_delay);
 
                     warn!(attempt, ?delay, error = %e, "Retrying after error");
                     sleep(delay).await;
                     attempt += 1;
                 }
-                Err(e) => return Err(e),
             }
         }
     }
@@ -340,5 +356,65 @@ mod tests {
             "Expected short delay with retry_after=0, got {:?}",
             elapsed
         );
+    }
+
+    /// Run `execute` against a server that asks for `retry_after` seconds on
+    /// the first `failures` calls. Returns the result, call count and time slept.
+    async fn run_with_server_delay(
+        retry_after: u64,
+        failures: u32,
+    ) -> (Result<(), MwApiError>, u32, Duration) {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let start = tokio::time::Instant::now();
+        let result = RetryPolicy::default()
+            .execute(|| async {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call < failures {
+                    Err(MwApiError::MaxLag { retry_after })
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+        (result, calls.into_inner(), start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_server_delay_at_limit_is_waited_out() {
+        let (result, calls, slept) = run_with_server_delay(MAX_SERVER_DELAY_SECS, 1).await;
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+        assert!(slept >= Duration::from_secs(MAX_SERVER_DELAY_SECS));
+        assert!(slept < Duration::from_secs(MAX_SERVER_DELAY_SECS + 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_server_delay_over_limit_is_an_error() {
+        for retry_after in [MAX_SERVER_DELAY_SECS + 1, u64::MAX] {
+            let (result, calls, slept) = run_with_server_delay(retry_after, 1).await;
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("not retrying"), "{err}");
+            assert_eq!(calls, 1);
+            assert_eq!(slept, Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_server_delay_over_limit_is_an_error_without_retries_left() {
+        let policy = RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        };
+        let result: Result<(), _> = policy
+            .execute(|| async { Err(MwApiError::RateLimited { retry_after: 3600 }) })
+            .await;
+        assert!(matches!(result, Err(MwApiError::RetryAfterTooLong { .. })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_repeated_server_delays_stay_bounded() {
+        let (result, calls, _) = run_with_server_delay(MAX_SERVER_DELAY_SECS, u32::MAX).await;
+        assert!(matches!(result, Err(MwApiError::MaxLag { .. })));
+        assert_eq!(calls, RetryPolicy::default().max_retries + 1);
     }
 }

@@ -380,7 +380,7 @@ pub async fn oauth2_exchange_code(
     }
 
     let client = build_oauth2_client(config)?;
-    let http_client = reqwest::Client::new();
+    let http_client = token_http_client()?;
 
     let token_result = client
         .exchange_code(AuthorizationCode::new(code.to_string()))
@@ -407,7 +407,7 @@ pub async fn oauth2_refresh_token(
     refresh_token: &str,
 ) -> Result<TokenResponse, MwApiError> {
     let client = build_oauth2_client(config)?;
-    let http_client = reqwest::Client::new();
+    let http_client = token_http_client()?;
 
     let token_result = client
         .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
@@ -444,6 +444,10 @@ fn build_oauth2_client(
             reason: format!("Invalid token URL: {}", e),
         })?;
 
+    // The client secret, codes and tokens go here, not to the wiki's API address.
+    crate::auth::require_https(auth_url.url())?;
+    crate::auth::require_https(token_url.url())?;
+
     Ok(BasicClient::new(ClientId::new(config.client_id.clone()))
         .set_client_secret(ClientSecret::new(
             config.client_secret.expose_secret().to_string(),
@@ -455,6 +459,17 @@ fn build_oauth2_client(
                 reason: format!("Invalid redirect URI: {}", e),
             }
         })?))
+}
+
+/// Wikimedia rejects requests without a User-Agent, which reqwest does not set
+/// by default.
+fn token_http_client() -> Result<reqwest::Client, MwApiError> {
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("AWB-RS/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        // A redirect would resend the code and client secret elsewhere.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
 }
 
 /// OAuth session manager (handles token lifecycle)
@@ -561,5 +576,30 @@ mod tests {
         // Nonces should be hex strings
         assert!(nonce1.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(nonce2.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn test_oauth2_refuses_clear_text_endpoints() {
+        let config = |auth: &str, token: &str| OAuth2Config {
+            client_id: "client".to_string(),
+            client_secret: SecretString::new("test_secret".to_string().into()),
+            redirect_uri: "http://localhost:8080/callback".to_string(),
+            token_endpoint: token.to_string(),
+            auth_endpoint: auth.to_string(),
+        };
+        let clear_token = config("https://wiki.invalid/auth", "http://wiki.invalid/token");
+        let clear_auth = config("http://wiki.invalid/auth", "https://wiki.invalid/token");
+
+        for err in [
+            oauth2_exchange_code(&clear_token, "code", "state", "state", "verifier")
+                .await
+                .unwrap_err(),
+            oauth2_refresh_token(&clear_token, "refresh")
+                .await
+                .unwrap_err(),
+            oauth2_authorization_url(&clear_auth).await.unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("does not use https"), "{err}");
+        }
     }
 }

@@ -41,6 +41,53 @@ enum AuthState {
     OAuth2 { session: OAuthSession },
 }
 
+/// `Retry-After` as delay-seconds or an HTTP date (RFC 9110), in seconds from
+/// `now`. `None` if the value is neither.
+fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // Only overflow can fail, and that must not look like a missing header.
+        return Some(value.parse().unwrap_or(u64::MAX));
+    }
+    // RFC 9110 also requires accepting the two obsolete date formats.
+    let date = chrono::DateTime::parse_from_rfc2822(value)
+        .map(|d| d.to_utc())
+        .ok()
+        .or_else(|| {
+            ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+                .iter()
+                .find_map(|f| chrono::NaiveDateTime::parse_from_str(value, f).ok())
+                .map(|d| d.and_utc())
+        })?;
+    let millis = date.signed_duration_since(now).num_milliseconds();
+    Some(u64::try_from(millis).map_or(0, |ms| ms.div_ceil(1000)))
+}
+
+/// Turn rate limiting and database lag into errors. This has to happen inside
+/// the retried operation, or `RetryPolicy` never sees them.
+async fn read_api_response(resp: reqwest::Response) -> Result<serde_json::Value, MwApiError> {
+    let resp = crate::auth::refuse_redirect(resp)?;
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| parse_retry_after(s, chrono::Utc::now()));
+    if resp.status() == 429 {
+        return Err(MwApiError::RateLimited {
+            retry_after: retry_after.unwrap_or(30),
+        });
+    }
+
+    let body: serde_json::Value = resp.json().await?;
+    // MediaWiki reports maxlag with status 200, and rejects the request before
+    // acting on it, so retrying an edit cannot save it twice.
+    if body["error"]["code"] == "maxlag" {
+        return Err(MwApiError::MaxLag {
+            retry_after: retry_after.unwrap_or(5),
+        });
+    }
+    Ok(body)
+}
+
 #[async_trait]
 pub trait MediaWikiClient: Send + Sync {
     async fn login_bot_password(&self, username: &str, password: &str) -> Result<(), MwApiError>;
@@ -75,6 +122,8 @@ impl ReqwestMwClient {
             .cookie_provider(jar)
             .user_agent("AWB-RS/0.1.0 (https://github.com/thomasvincent/awb-rs; awb-rs@users.noreply.github.com)")
             .timeout(std::time::Duration::from_secs(30))
+            // Logins and edits must only go to the configured wiki.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
         Ok(Self {
@@ -142,11 +191,13 @@ impl MediaWikiClient for ReqwestMwClient {
     }
 
     async fn login_oauth1(&self, config: OAuth1Config) -> Result<(), MwApiError> {
+        crate::auth::require_https(&self.api_url)?;
         *self.auth_state.write().await = AuthState::OAuth1 { config };
         Ok(())
     }
 
     async fn login_oauth2(&self, session: OAuthSession) -> Result<(), MwApiError> {
+        crate::auth::require_https(&self.api_url)?;
         if !session.is_valid() {
             return Err(MwApiError::AuthError {
                 reason: "OAuth2 session is invalid or expired".into(),
@@ -195,31 +246,13 @@ impl MediaWikiClient for ReqwestMwClient {
                     .await?;
                 let http_resp = builder.send().await?;
 
-                // Check for HTTP 429 Rate Limited before parsing JSON
-                if http_resp.status() == 429 {
-                    let retry_after = http_resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(30);
-                    return Err(MwApiError::RateLimited { retry_after });
-                }
-
-                http_resp.json().await.map_err(MwApiError::from)
+                read_api_response(http_resp).await
             })
             .await?;
 
         // Check for API errors
         if let Some(error) = resp.get("error") {
             let code = error["code"].as_str().unwrap_or("unknown").to_string();
-            if code == "maxlag" {
-                let retry_after = error["info"]
-                    .as_str()
-                    .and_then(|s| s.split_whitespace().find_map(|w| w.parse::<u64>().ok()))
-                    .unwrap_or(5);
-                return Err(MwApiError::MaxLag { retry_after });
-            }
             let info = error["info"].as_str().unwrap_or("").to_string();
             return Err(MwApiError::ApiError { code, info });
         }
@@ -356,18 +389,7 @@ impl MediaWikiClient for ReqwestMwClient {
                         .await?;
                     let http_resp = builder.send().await?;
 
-                    // Check for HTTP 429 Rate Limited before parsing JSON
-                    if http_resp.status() == 429 {
-                        let retry_after = http_resp
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(30);
-                        return Err(MwApiError::RateLimited { retry_after });
-                    }
-
-                    http_resp.json().await.map_err(MwApiError::from)
+                    read_api_response(http_resp).await
                 })
                 .await?;
 
@@ -390,13 +412,6 @@ impl MediaWikiClient for ReqwestMwClient {
                         }
                         // Already refreshed once — fail
                         Err(MwApiError::BadToken)
-                    }
-                    "maxlag" => {
-                        let retry_after = info
-                            .split_whitespace()
-                            .find_map(|w| w.parse::<u64>().ok())
-                            .unwrap_or(5);
-                        Err(MwApiError::MaxLag { retry_after })
                     }
                     _ => Err(MwApiError::ApiError { code, info }),
                 };
@@ -437,18 +452,7 @@ impl MediaWikiClient for ReqwestMwClient {
                     .await?;
                 let http_resp = builder.send().await?;
 
-                // Check for HTTP 429 Rate Limited before parsing JSON
-                if http_resp.status() == 429 {
-                    let retry_after = http_resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(30);
-                    return Err(MwApiError::RateLimited { retry_after });
-                }
-
-                http_resp.json().await.map_err(MwApiError::from)
+                read_api_response(http_resp).await
             })
             .await?;
 
@@ -500,30 +504,13 @@ impl MediaWikiClient for ReqwestMwClient {
                         .await?;
                     let http_resp = builder.send().await?;
 
-                    if http_resp.status() == 429 {
-                        let retry_after = http_resp
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(30);
-                        return Err(MwApiError::RateLimited { retry_after });
-                    }
-
-                    http_resp.json().await.map_err(MwApiError::from)
+                    read_api_response(http_resp).await
                 })
                 .await?;
 
             // Check for API errors
             if let Some(error) = resp.get("error") {
                 let code = error["code"].as_str().unwrap_or("unknown").to_string();
-                if code == "maxlag" {
-                    let retry_after = error["info"]
-                        .as_str()
-                        .and_then(|s| s.split_whitespace().find_map(|w| w.parse::<u64>().ok()))
-                        .unwrap_or(5);
-                    return Err(MwApiError::MaxLag { retry_after });
-                }
                 let info = error["info"].as_str().unwrap_or("").to_string();
                 return Err(MwApiError::ApiError { code, info });
             }
@@ -583,30 +570,13 @@ impl MediaWikiClient for ReqwestMwClient {
                         .await?;
                     let http_resp = builder.send().await?;
 
-                    if http_resp.status() == 429 {
-                        let retry_after = http_resp
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(30);
-                        return Err(MwApiError::RateLimited { retry_after });
-                    }
-
-                    http_resp.json().await.map_err(MwApiError::from)
+                    read_api_response(http_resp).await
                 })
                 .await?;
 
             // Check for API errors
             if let Some(error) = resp.get("error") {
                 let code = error["code"].as_str().unwrap_or("unknown").to_string();
-                if code == "maxlag" {
-                    let retry_after = error["info"]
-                        .as_str()
-                        .and_then(|s| s.split_whitespace().find_map(|w| w.parse::<u64>().ok()))
-                        .unwrap_or(5);
-                    return Err(MwApiError::MaxLag { retry_after });
-                }
                 let info = error["info"].as_str().unwrap_or("").to_string();
                 return Err(MwApiError::ApiError { code, info });
             }
@@ -666,30 +636,13 @@ impl MediaWikiClient for ReqwestMwClient {
                         .await?;
                     let http_resp = builder.send().await?;
 
-                    if http_resp.status() == 429 {
-                        let retry_after = http_resp
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(30);
-                        return Err(MwApiError::RateLimited { retry_after });
-                    }
-
-                    http_resp.json().await.map_err(MwApiError::from)
+                    read_api_response(http_resp).await
                 })
                 .await?;
 
             // Check for API errors
             if let Some(error) = resp.get("error") {
                 let code = error["code"].as_str().unwrap_or("unknown").to_string();
-                if code == "maxlag" {
-                    let retry_after = error["info"]
-                        .as_str()
-                        .and_then(|s| s.split_whitespace().find_map(|w| w.parse::<u64>().ok()))
-                        .unwrap_or(5);
-                    return Err(MwApiError::MaxLag { retry_after });
-                }
                 let info = error["info"].as_str().unwrap_or("").to_string();
                 return Err(MwApiError::ApiError { code, info });
             }
@@ -727,6 +680,29 @@ mod tests {
     use super::*;
     use awb_domain::profile::ThrottlePolicy;
     use std::time::Duration;
+
+    #[test]
+    fn test_parse_retry_after() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        for (value, expected) in [
+            ("0", Some(0)),
+            ("300", Some(300)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("99999999999999999999999999", Some(u64::MAX)),
+            ("Thu, 01 Jan 2026 00:05:00 GMT", Some(300)),
+            ("Wed, 31 Dec 2025 23:00:00 GMT", Some(0)),
+            ("Thursday, 01-Jan-26 00:05:00 GMT", Some(300)),
+            ("Thu Jan  1 00:05:00 2026", Some(300)),
+            ("", None),
+            ("-5", None),
+            ("1.5", None),
+            ("soon", None),
+        ] {
+            assert_eq!(parse_retry_after(value, now), expected, "{value:?}");
+        }
+    }
 
     #[test]
     fn test_reqwest_mw_client_new_returns_ok() {

@@ -4,7 +4,7 @@
 use crate::checkpoint::Checkpoint;
 use crate::config::BotConfig;
 use crate::report::{BotReport, PageAction, PageResult};
-use awb_domain::types::Title;
+use awb_domain::types::{Namespace, Title};
 use awb_engine::transform::TransformEngine;
 use awb_mw_api::client::{EditRequest, MediaWikiClient};
 use awb_mw_api::error::MwApiError;
@@ -22,6 +22,11 @@ use tokio::signal;
 pub enum BotError {
     #[error("API error: {0}")]
     ApiError(String),
+
+    /// The server asked for a pause that was not waited out, so no further
+    /// requests may be made.
+    #[error("Stopping: {0}")]
+    ServerDelay(String),
 
     #[error("Engine error: {0}")]
     EngineError(String),
@@ -79,6 +84,15 @@ impl<C: MediaWikiClient> BotRunner<C> {
     fn redact_error_message(&self, message: &str) -> String {
         let secret_refs: Vec<&str> = self.secrets.iter().map(|s| s.as_str()).collect();
         redact_secrets(message, &secret_refs)
+    }
+
+    fn api_error(&self, error: MwApiError) -> BotError {
+        let message = self.redact_error_message(&error.to_string());
+        if error.is_server_delay() {
+            BotError::ServerDelay(message)
+        } else {
+            BotError::ApiError(message)
+        }
     }
 
     /// Create a bot runner with existing checkpoint
@@ -163,6 +177,12 @@ impl<C: MediaWikiClient> BotRunner<C> {
                     self.checkpoint
                         .record_page(page_title.clone(), edited, skipped, errored);
                 }
+                Err(e @ BotError::ServerDelay(_)) => {
+                    // The page stays unrecorded so a resumed run picks it up.
+                    self.persist_checkpoint().await;
+                    self.report.finalize(false, Some(e.to_string()));
+                    return Err(e);
+                }
                 Err(e) => {
                     let error_msg = e.to_string();
                     let redacted_msg = self.redact_error_message(&error_msg);
@@ -216,6 +236,17 @@ impl<C: MediaWikiClient> BotRunner<C> {
         Ok(self.report.clone())
     }
 
+    fn namespace_skipped(page_title: &str, namespace: Namespace) -> PageResult {
+        PageResult {
+            title: page_title.to_string(),
+            action: PageAction::Skipped,
+            diff_summary: Some(format!("Namespace {namespace:?} not in allowed list")),
+            warnings: vec![],
+            error: None,
+            timestamp: Utc::now(),
+        }
+    }
+
     /// Process a single page with instrumentation
     async fn process_page_instrumented(
         &self,
@@ -244,27 +275,28 @@ impl<C: MediaWikiClient> BotRunner<C> {
                 page_title,
                 parsed.namespace
             );
-            return Ok(PageResult {
-                title: page_title.to_string(),
-                action: PageAction::Skipped,
-                diff_summary: Some(format!(
-                    "Namespace {:?} not in allowed list",
-                    parsed.namespace
-                )),
-                warnings: vec![],
-                error: None,
-                timestamp: Utc::now(),
-            });
+            return Ok(Self::namespace_skipped(page_title, parsed.namespace));
         }
 
-        let title = Title::new(parsed.namespace, &parsed.name);
+        // Ask for the title as listed: on a wiki with case-sensitive titles the
+        // normalized form is another page.
+        let title = Title {
+            namespace: parsed.namespace,
+            name: parsed.name,
+            display: page_title.to_string(),
+        };
 
         // Fetch page content
-        let page = self.client.get_page(&title).await.map_err(|e| {
-            let msg = e.to_string();
-            let redacted = self.redact_error_message(&msg);
-            BotError::ApiError(redacted)
-        })?;
+        let page = self
+            .client
+            .get_page(&title)
+            .await
+            .map_err(|e| self.api_error(e))?;
+
+        // The wiki knows its own namespaces; parse_title only knows English prefixes.
+        if !self.config.is_namespace_allowed(page.title.namespace) {
+            return Ok(Self::namespace_skipped(page_title, page.title.namespace));
+        }
 
         // Check {{bots}}/{{nobots}} policy before transforming
         let policy_result =
@@ -357,11 +389,10 @@ impl<C: MediaWikiClient> BotRunner<C> {
                 // Fetch latest page content if this is a retry
                 let current_page = if attempt > 0 {
                     tracing::debug!("Retrying edit for {} (attempt {})", page_title, attempt + 1);
-                    self.client.get_page(&title).await.map_err(|e| {
-                        let msg = e.to_string();
-                        let redacted = self.redact_error_message(&msg);
-                        BotError::ApiError(redacted)
-                    })?
+                    self.client
+                        .get_page(&title)
+                        .await
+                        .map_err(|e| self.api_error(e))?
                 } else {
                     page.clone()
                 };
@@ -473,9 +504,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
                     }
                     Err(e) => {
                         // Other errors - fail immediately
-                        let msg = e.to_string();
-                        let redacted = self.redact_error_message(&msg);
-                        return Err(BotError::ApiError(redacted));
+                        return Err(self.api_error(e));
                     }
                 }
             }
@@ -579,12 +608,17 @@ mod tests {
     // Mock MediaWiki client for testing
     struct MockClient {
         pages: std::collections::HashMap<String, PageContent>,
+        /// Fail every fetch with a server delay too long to wait out.
+        asks_for_long_delay: bool,
+        requested: std::sync::Mutex<Vec<String>>,
     }
 
     impl MockClient {
         fn new() -> Self {
             Self {
                 pages: std::collections::HashMap::new(),
+                asks_for_long_delay: false,
+                requested: std::sync::Mutex::default(),
             }
         }
 
@@ -627,6 +661,16 @@ mod tests {
         }
 
         async fn get_page(&self, title: &Title) -> Result<PageContent, MwApiError> {
+            self.requested
+                .lock()
+                .unwrap()
+                .push(format!("get {}", title.display));
+            if self.asks_for_long_delay {
+                return Err(MwApiError::RetryAfterTooLong {
+                    cause: Box::new(MwApiError::RateLimited { retry_after: 3600 }),
+                    limit: 300,
+                });
+            }
             self.pages
                 .get(&title.display)
                 .cloned()
@@ -636,7 +680,11 @@ mod tests {
                 })
         }
 
-        async fn edit_page(&self, _edit: &EditRequest) -> Result<EditResponse, MwApiError> {
+        async fn edit_page(&self, edit: &EditRequest) -> Result<EditResponse, MwApiError> {
+            self.requested
+                .lock()
+                .unwrap()
+                .push(format!("edit {}", edit.title.display));
             Ok(EditResponse {
                 result: "Success".to_string(),
                 new_revid: Some(101),
@@ -671,6 +719,68 @@ mod tests {
         ) -> Result<Vec<String>, MwApiError> {
             Ok(vec![])
         }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_requests_titles_as_listed() {
+        let mut client = MockClient::new();
+        client.add_page("apple", "Text");
+        client.add_page("Apple", "Another page");
+        let engine = TransformEngine::new(&RuleSet::new(), FixRegistry::new(), HashSet::new())
+            .expect("engine");
+        let client = Arc::new(client);
+        let mut runner = BotRunner::new(
+            BotConfig::default().with_skip_no_change(false),
+            MockClient::new(),
+            engine,
+            vec!["apple".to_string()],
+        );
+        runner.client = client.clone();
+
+        runner.run().await.expect("bot run succeeds");
+
+        assert_eq!(
+            *client.requested.lock().unwrap(),
+            ["get apple", "edit apple"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_uses_the_namespace_of_the_wiki() {
+        let mut client = MockClient::new();
+        client.add_page("Draft:Bar", "Text");
+        client.pages.get_mut("Draft:Bar").unwrap().title.namespace = Namespace(118);
+        let engine = TransformEngine::new(&RuleSet::new(), FixRegistry::new(), HashSet::new())
+            .expect("engine");
+        let client = Arc::new(client);
+        let mut runner = BotRunner::new(
+            BotConfig::default().with_skip_no_change(false),
+            MockClient::new(),
+            engine,
+            vec!["Draft:Bar".to_string()],
+        );
+        runner.client = client.clone();
+
+        let report = runner.run().await.expect("bot run succeeds");
+
+        assert_eq!(report.pages_skipped, 1);
+        assert_eq!(*client.requested.lock().unwrap(), ["get Draft:Bar"]);
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_stops_on_excessive_server_delay() {
+        let mut client = MockClient::new();
+        client.asks_for_long_delay = true;
+        let engine = TransformEngine::new(&RuleSet::new(), FixRegistry::new(), HashSet::new())
+            .expect("engine");
+        let pages = vec!["Page1".to_string(), "Page2".to_string()];
+        let mut runner = BotRunner::new(BotConfig::default(), client, engine, pages);
+
+        let err = runner.run().await.unwrap_err();
+
+        assert!(err.to_string().contains("not retrying"), "{err}");
+        assert_eq!(runner.report.pages_processed, 0);
+        assert!(!runner.checkpoint.is_completed("Page1"));
     }
 
     #[tokio::test]
@@ -912,7 +1022,7 @@ mod tests {
                 // Return error containing a secret
                 Err(MwApiError::ApiError {
                     code: "auth_error".to_string(),
-                    info: "Authentication failed with token=secret987654321".to_string(),
+                    info: "Authentication failed with token=secret987654321".to_string(), // gitleaks:allow (fake fixture for the redaction test)
                 })
             }
 

@@ -17,6 +17,11 @@ pub enum CheckpointError {
 /// Checkpoint data for resuming bot runs
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
+    /// What the progress belongs to, such as the wiki and the mode. The same
+    /// title on another wiki is another page.
+    #[serde(default)]
+    pub job: Option<String>,
+
     /// Index of the last processed page
     pub last_processed_index: usize,
 
@@ -44,6 +49,7 @@ impl Checkpoint {
     /// Create a new checkpoint
     pub fn new() -> Self {
         Self {
+            job: None,
             last_processed_index: 0,
             completed_pages: Vec::new(),
             completed_pages_set: std::collections::HashSet::new(),
@@ -75,6 +81,12 @@ impl Checkpoint {
 
         // fsync parent directory to ensure directory entry is durable
         if let Some(parent) = path.parent() {
+            // A plain file name has an empty parent.
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
             let dir = std::fs::File::open(parent)?;
             dir.sync_all()?;
         }
@@ -227,5 +239,17 @@ mod tests {
         assert_eq!(loaded.completed_pages.len(), 3);
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Checkpoint::save opens parent directory which fails on Windows"
+    )]
+    fn test_save_accepts_a_plain_file_name() {
+        let name = format!("awb-checkpoint-test-{}.json", std::process::id());
+        let saved = Checkpoint::new().save(Path::new(&name));
+        let _ = std::fs::remove_file(&name);
+        saved.expect("saved in the current directory");
     }
 }

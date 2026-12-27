@@ -5,8 +5,9 @@ use awb_domain::profile::ThrottlePolicy;
 use awb_domain::types::*;
 use awb_mw_api::client::{EditRequest, MediaWikiClient, ReqwestMwClient};
 use awb_mw_api::error::MwApiError;
+use awb_mw_api::oauth::{OAuth2Config, oauth2_exchange_code, oauth2_refresh_token};
 use std::time::Duration;
-use wiremock::matchers::{body_string_contains, method, query_param};
+use wiremock::matchers::{body_string_contains, header_exists, method, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Helper to create a test client pointing at a mock server
@@ -451,4 +452,316 @@ async fn test_retry_on_server_error() {
 
     assert!(result.is_ok(), "Should succeed after retry");
     assert_eq!(result.unwrap(), "test_csrf_token+\\");
+}
+
+/// One retry keeps the backoff these tests sit through to a couple of seconds.
+fn single_retry_client(mock_url: &str) -> ReqwestMwClient {
+    let api_url = url::Url::parse(mock_url).expect("Invalid mock URL");
+    let policy = ThrottlePolicy {
+        min_edit_interval: Duration::from_millis(10),
+        maxlag: 5,
+        max_retries: 1,
+        backoff_base: Duration::from_millis(10),
+    };
+    ReqwestMwClient::new(api_url, policy).expect("Failed to create test client")
+}
+
+/// A maxlag error as MediaWiki sends it: status 200 with a Retry-After header.
+fn maxlag_response(retry_after: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("Retry-After", retry_after)
+        .set_body_json(serde_json::json!({
+            "error": {
+                "code": "maxlag",
+                "info": "Waiting for 10.64.48.35: 6.1 seconds lagged"
+            }
+        }))
+}
+
+/// Answer the first request with maxlag and the next one with `body`.
+async fn mount_lagged_once(server: &MockServer, verb: &str, body: serde_json::Value) {
+    Mock::given(method(verb))
+        .respond_with(maxlag_response("0"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method(verb))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn test_get_page_retries_maxlag() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"query": {"pages": {"1": {
+        "pageid": 1, "ns": 0, "title": "Test Page",
+        "revisions": [{"revid": 2, "timestamp": "2024-01-15T10:30:00Z"}]
+    }}}});
+    mount_lagged_once(&server, "GET", body).await;
+
+    let title = Title::new(Namespace(0), "Test Page");
+    let page = single_retry_client(&server.uri())
+        .get_page(&title)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(page.revision.0, 2);
+}
+
+#[tokio::test]
+async fn test_edit_page_retries_maxlag() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("meta", "tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query": {"tokens": {"csrftoken": "token+\\"}}
+        })))
+        .mount(&server)
+        .await;
+    let body = serde_json::json!({"edit": {"result": "Success", "newrevid": 3}});
+    mount_lagged_once(&server, "POST", body).await;
+
+    let edit = EditRequest {
+        title: Title::new(Namespace(0), "Test Page"),
+        text: "text".to_string(),
+        summary: "summary".to_string(),
+        minor: true,
+        bot: true,
+        base_timestamp: "2024-01-15T10:30:00Z".to_string(),
+        start_timestamp: "2024-01-15T10:31:00Z".to_string(),
+        section: None,
+    };
+    let response = single_retry_client(&server.uri())
+        .edit_page(&edit)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(response.new_revid, Some(3));
+}
+
+#[tokio::test]
+async fn test_list_category_members_retries_maxlag() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"query": {"categorymembers": [{"title": "A"}]}});
+    mount_lagged_once(&server, "GET", body).await;
+
+    let titles = single_retry_client(&server.uri())
+        .list_category_members("Stubs", 10)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(titles, ["A"]);
+}
+
+#[tokio::test]
+async fn test_search_pages_retries_maxlag() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"query": {"search": [{"title": "A"}]}});
+    mount_lagged_once(&server, "GET", body).await;
+
+    let titles = single_retry_client(&server.uri())
+        .search_pages("query", 10)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(titles, ["A"]);
+}
+
+#[tokio::test]
+async fn test_get_backlinks_retries_maxlag() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"query": {"backlinks": [{"title": "A"}]}});
+    mount_lagged_once(&server, "GET", body).await;
+
+    let titles = single_retry_client(&server.uri())
+        .get_backlinks("Target", 10)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(titles, ["A"]);
+}
+
+#[tokio::test]
+async fn test_maxlag_reports_retry_after_header_when_retries_run_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(maxlag_response("7"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let policy = ThrottlePolicy {
+        max_retries: 0,
+        ..ThrottlePolicy::default()
+    };
+    let api_url = url::Url::parse(&server.uri()).expect("Invalid mock URL");
+    let err = ReqwestMwClient::new(api_url, policy)
+        .expect("Failed to create test client")
+        .search_pages("query", 10)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MwApiError::MaxLag { retry_after: 7 }),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_oauth2_token_requests_send_a_user_agent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header_exists("user-agent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "mock", "token_type": "Bearer"
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let config = OAuth2Config {
+        client_id: "client".to_string(),
+        client_secret: String::new().into(),
+        redirect_uri: "http://localhost:8080/callback".to_string(),
+        token_endpoint: format!("{}/token", server.uri()),
+        auth_endpoint: format!("{}/authorize", server.uri()),
+    };
+    oauth2_exchange_code(&config, "code", "state", "state", &"v".repeat(43))
+        .await
+        .expect("code exchange");
+    oauth2_refresh_token(&config, "refresh")
+        .await
+        .expect("token refresh");
+}
+
+/// Send `template` for every request and return the error from one search,
+/// which must give up without sleeping or asking again.
+async fn search_error_without_retry(template: ResponseTemplate) -> MwApiError {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(template)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = create_test_client(&server.uri());
+    tokio::time::timeout(Duration::from_secs(1), client.search_pages("query", 10))
+        .await
+        .expect("must not sleep on an excessive delay")
+        .expect_err("must not succeed")
+}
+
+#[tokio::test]
+async fn test_excessive_maxlag_retry_after_is_an_error() {
+    // 301 is just over the limit, then u64::MAX, one past it, and a date.
+    for value in [
+        "301",
+        "18446744073709551615",
+        "18446744073709551616",
+        "Fri, 31 Dec 9999 23:59:59 GMT",
+    ] {
+        let err = search_error_without_retry(maxlag_response(value)).await;
+        assert!(err.to_string().contains("not retrying"), "{value}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn test_excessive_rate_limit_retry_after_is_an_error() {
+    for value in ["301", "18446744073709551615"] {
+        let template = ResponseTemplate::new(429).insert_header("Retry-After", value);
+        let err = search_error_without_retry(template).await;
+        assert!(err.to_string().contains("not retrying"), "{value}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn test_malformed_retry_after_uses_the_default() {
+    let server = MockServer::start().await;
+    for (verb, template) in [
+        ("GET", maxlag_response("-5")),
+        (
+            "POST",
+            ResponseTemplate::new(429).insert_header("Retry-After", "soon"),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+    }
+    let policy = ThrottlePolicy {
+        max_retries: 0,
+        ..ThrottlePolicy::default()
+    };
+    let api_url = url::Url::parse(&server.uri()).expect("Invalid mock URL");
+    let client = ReqwestMwClient::new(api_url, policy).expect("Failed to create test client");
+
+    let err = client.search_pages("query", 10).await.unwrap_err();
+    assert!(
+        matches!(err, MwApiError::MaxLag { retry_after: 5 }),
+        "{err}"
+    );
+    let title = Title::new(Namespace(0), "Test Page");
+    let err = client.parse_wikitext("text", &title).await.unwrap_err();
+    assert!(
+        matches!(err, MwApiError::RateLimited { retry_after: 30 }),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_oauth2_token_request_does_not_follow_redirects() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/elsewhere"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let config = OAuth2Config {
+        client_id: "client".to_string(),
+        client_secret: String::new().into(),
+        redirect_uri: "http://localhost:8080/callback".to_string(),
+        token_endpoint: format!("{}/token", server.uri()),
+        auth_endpoint: format!("{}/authorize", server.uri()),
+    };
+    oauth2_refresh_token(&config, "refresh")
+        .await
+        .expect_err("a redirect is not a token");
+}
+
+fn random_password() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    std::hash::RandomState::new()
+        .build_hasher()
+        .finish()
+        .to_string()
+}
+
+#[tokio::test]
+async fn test_redirects_are_not_followed() {
+    for status in [301, 302, 307, 308] {
+        let wiki = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("type", "login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "query": { "tokens": { "logintoken": "token" } }
+            })))
+            .mount(&wiki)
+            .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(status).insert_header("Location", other.uri()))
+            .mount(&wiki)
+            .await;
+        let client = create_test_client(&wiki.uri());
+
+        let login = client
+            .login_bot_password("TestBot", &random_password())
+            .await;
+        let page = client.get_page(&Title::new(Namespace::MAIN, "Page")).await;
+
+        for err in [login.unwrap_err(), page.unwrap_err()] {
+            assert!(
+                matches!(err, MwApiError::Http { status: s, .. } if s == status),
+                "{err}"
+            );
+        }
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
 }

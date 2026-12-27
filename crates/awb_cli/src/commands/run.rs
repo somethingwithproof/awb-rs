@@ -6,6 +6,7 @@ use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
 use awb_domain::types::Title;
 use awb_engine::diff_engine::{compute_diff, to_unified};
 use awb_mw_api::client::{EditRequest, MediaWikiClient};
+use awb_security::CredentialPort;
 use chrono::Utc;
 use console::style;
 use dialoguer::Select;
@@ -23,14 +24,27 @@ fn mode_label(batch: bool, dry_run: bool, cat: &Catalog) -> console::StyledObjec
     }
 }
 
-pub async fn run(
-    wiki: Url,
-    profile_path: PathBuf,
-    batch: bool,
-    dry_run: bool,
-    auth_profile: String,
-    locale: Locale,
-) -> Result<()> {
+/// Arguments for the run command
+pub struct RunArgs {
+    pub wiki: Url,
+    pub profile_path: PathBuf,
+    pub pages_path: PathBuf,
+    pub batch: bool,
+    pub dry_run: bool,
+    pub auth_profile: String,
+    pub locale: Locale,
+}
+
+pub async fn run(args: RunArgs, cred_store: &dyn CredentialPort) -> Result<()> {
+    let RunArgs {
+        wiki,
+        profile_path,
+        pages_path,
+        batch,
+        dry_run,
+        auth_profile,
+        locale,
+    } = args;
     let cat = locale.catalog();
     super::emit_stdout_line(&format!("{}", style(cat.run_title).bold().cyan()));
     super::emit_stdout_line(&format!("{}: {}", cat.label_wiki, wiki));
@@ -46,15 +60,12 @@ pub async fn run(
     ));
     super::emit_stdout_line("");
 
-    let (client, _password) =
-        super::connect_authenticated_client(&wiki, &profile_path, &auth_profile, cat).await?;
+    // Before signing in, so that a bad list stops the run early.
+    let titles = super::list::read_page_list(&pages_path, cat).await?;
 
-    // For demo purposes, generate a simple page list
-    // In real usage, this would come from the profile configuration
-    let titles = vec![
-        Title::new(awb_domain::types::Namespace::MAIN, "Test Page 1"),
-        Title::new(awb_domain::types::Namespace::MAIN, "Test Page 2"),
-    ];
+    let (client, _password) =
+        super::connect_authenticated_client(&wiki, &profile_path, &auth_profile, cred_store, cat)
+            .await?;
 
     run_workflow(&client, batch, dry_run, &titles, cat).await
 }
@@ -90,6 +101,8 @@ async fn run_workflow<C: MediaWikiClient>(
         // Fetch page
         let page = match client.get_page(title).await {
             Ok(p) => p,
+            // Going on to the next page would ask again sooner than allowed.
+            Err(e) if e.is_server_delay() => return Err(e.into()),
             Err(e) => {
                 pb.println(format!(
                     "  {} {}",
@@ -207,6 +220,7 @@ async fn run_workflow<C: MediaWikiClient>(
                     ));
                     saved_count += 1;
                 }
+                Err(e) if e.is_server_delay() => return Err(e.into()),
                 Err(e) => {
                     pb.println(format!(
                         "  {} {}",
@@ -259,6 +273,7 @@ mod tests {
     use super::*;
     use crate::commands::test_support::{MockMwClient, TestTempDir, write_test_profile};
     use awb_domain::types::Namespace;
+    use awb_security::InMemoryCredentialStore;
 
     #[test]
     fn test_mode_label_variants() {
@@ -293,7 +308,10 @@ mod tests {
         let tmp = TestTempDir::new("run");
         let wiki = Url::parse("https://en.wikipedia.org/w/api.php").unwrap();
 
+        let store = InMemoryCredentialStore::new();
         let missing = tmp.path().join("nonexistent.toml");
+        let pages = tmp.path().join("pages.txt");
+        std::fs::write(&pages, "Page\n").expect("write pages file");
         for (batch, dry_run, locale) in [
             (false, true, Locale::En),
             (true, false, Locale::De),
@@ -301,12 +319,16 @@ mod tests {
         ] {
             let cat = locale.catalog();
             let err = run(
-                wiki.clone(),
-                missing.clone(),
-                batch,
-                dry_run,
-                "default".to_string(),
-                locale,
+                RunArgs {
+                    wiki: wiki.clone(),
+                    profile_path: missing.clone(),
+                    pages_path: pages.clone(),
+                    batch,
+                    dry_run,
+                    auth_profile: "default".to_string(),
+                    locale,
+                },
+                &store,
             )
             .await
             .unwrap_err();
@@ -316,10 +338,51 @@ mod tests {
         let valid = tmp.path().join("profiles.toml");
         write_test_profile(&valid, "bot-main", &wiki);
         let cat = Locale::Es.catalog();
-        let err = run(wiki, valid, false, true, "bot-main".to_string(), Locale::Es)
+        let err = run(
+            RunArgs {
+                wiki: wiki.clone(),
+                profile_path: valid.clone(),
+                pages_path: pages.clone(),
+                batch: false,
+                dry_run: true,
+                auth_profile: "bot-main".to_string(),
+                locale: Locale::Es,
+            },
+            &store,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(cat.err_no_stored_creds));
+
+        // A page list without titles is refused before the credentials are read.
+        std::fs::write(&pages, "\n  \n").expect("empty pages file");
+        let err = run(
+            RunArgs {
+                wiki,
+                profile_path: valid,
+                pages_path: pages,
+                batch: true,
+                dry_run: false,
+                auth_profile: "bot-main".to_string(),
+                locale: Locale::En,
+            },
+            &store,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("No page titles in"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_run_workflow_stops_on_excessive_server_delay() {
+        let mut client = MockMwClient::new();
+        client.asks_for_long_delay = true;
+        let titles = vec![Title::new(Namespace::MAIN, "Page")];
+
+        let err = run_workflow(&client, true, false, &titles, Locale::En.catalog())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains(cat.err_no_stored_creds));
+        assert!(err.to_string().contains("not retrying"), "{err}");
     }
 
     #[tokio::test]

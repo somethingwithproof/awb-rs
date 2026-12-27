@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use awb_domain::i18n::Catalog;
 use awb_domain::profile::AuthMethod;
 use awb_mw_api::client::{MediaWikiClient, ReqwestMwClient};
-use awb_security::{CredentialPort, InMemoryCredentialStore};
+use awb_security::CredentialPort;
 use awb_storage::TomlConfigStore;
 use console::style;
 use std::path::Path;
@@ -59,10 +59,71 @@ pub(crate) async fn authenticate_client<C: MediaWikiClient>(
     Ok(())
 }
 
+/// A bot password with the wiki and account it belongs to, kept in one keyring entry.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedLogin {
+    wiki: Url,
+    username: String,
+    password: String,
+}
+
+fn login_entry(auth_profile: &str) -> String {
+    format!("{auth_profile}_login")
+}
+
+pub(crate) fn save_login(
+    cred_store: &dyn CredentialPort,
+    auth_profile: &str,
+    wiki: &Url,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    let saved = serde_json::to_string(&SavedLogin {
+        wiki: wiki.clone(),
+        username: username.to_string(),
+        password: password.to_string(),
+    })?;
+    cred_store.set_password(&login_entry(auth_profile), &saved)?;
+    // Earlier versions saved the password here, without its wiki. Leave the entry
+    // alone if it is the login of another profile, such as "x" for "x_login".
+    if let Ok(old) = cred_store.get_password(auth_profile)
+        && serde_json::from_str::<SavedLogin>(&old).is_err()
+    {
+        let _ = cred_store.delete_password(auth_profile);
+    }
+    Ok(())
+}
+
+/// Returns the saved password, but only for the wiki and account it was saved for.
+fn load_login(
+    cred_store: &dyn CredentialPort,
+    auth_profile: &str,
+    wiki: &Url,
+    username: &str,
+    cat: &Catalog,
+) -> Result<String> {
+    let saved = cred_store
+        .get_password(&login_entry(auth_profile))
+        .context(cat.err_no_stored_creds)?;
+    // The parse error is dropped, as it could repeat part of the entry.
+    let saved: SavedLogin =
+        serde_json::from_str(&saved).map_err(|_| anyhow::anyhow!(cat.err_no_stored_creds))?;
+    if saved.wiki != *wiki || saved.username != username {
+        anyhow::bail!(
+            "The password saved for {auth_profile} belongs to {} on {}, not {username} on {wiki}. \
+             Run login again.",
+            saved.username,
+            saved.wiki
+        );
+    }
+    Ok(saved.password)
+}
+
 pub(crate) async fn connect_authenticated_client(
     wiki: &Url,
     profile_path: &Path,
     auth_profile: &str,
+    cred_store: &dyn CredentialPort,
     cat: &Catalog,
 ) -> Result<(ReqwestMwClient, String)> {
     // Load profile
@@ -71,11 +132,18 @@ pub(crate) async fn connect_authenticated_client(
         .load_profile(auth_profile)
         .context(cat.err_load_profile)?;
 
+    if profile.api_url != *wiki {
+        anyhow::bail!(
+            "--wiki {wiki} does not match api_url {} in the profile",
+            profile.api_url
+        );
+    }
+
+    awb_mw_api::auth::require_https(wiki)?;
+
     // Get credentials
-    let cred_store = InMemoryCredentialStore::new();
-    let password = cred_store
-        .get_password(auth_profile)
-        .context(cat.err_no_stored_creds)?;
+    let username = bot_password_username(&profile.auth_method, cat)?;
+    let password = load_login(cred_store, auth_profile, wiki, username, cat)?;
 
     // Create client and login
     let client = ReqwestMwClient::new(wiki.clone(), profile.throttle_policy.clone())
@@ -133,6 +201,14 @@ pub(crate) mod test_support {
         std::env::var("AWB_TEST_CRED").unwrap_or_default()
     }
 
+    pub(crate) fn random_password() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        std::hash::RandomState::new()
+            .build_hasher()
+            .finish()
+            .to_string()
+    }
+
     pub(crate) fn write_test_profile(path: &Path, id: &str, wiki: &Url) {
         let store = TomlConfigStore::new(path);
         let profile = Profile {
@@ -153,6 +229,7 @@ pub(crate) mod test_support {
         pub(crate) fail_login: bool,
         pub(crate) fail_csrf: bool,
         pub(crate) fail_edit: bool,
+        pub(crate) asks_for_long_delay: bool,
     }
 
     impl MockMwClient {
@@ -162,6 +239,7 @@ pub(crate) mod test_support {
                 fail_login: false,
                 fail_csrf: false,
                 fail_edit: false,
+                asks_for_long_delay: false,
             }
         }
 
@@ -216,6 +294,12 @@ pub(crate) mod test_support {
         }
 
         async fn get_page(&self, title: &Title) -> Result<PageContent, MwApiError> {
+            if self.asks_for_long_delay {
+                return Err(MwApiError::RetryAfterTooLong {
+                    cause: Box::new(MwApiError::RateLimited { retry_after: 3600 }),
+                    limit: 300,
+                });
+            }
             self.pages
                 .get(&title.display)
                 .cloned()
@@ -273,6 +357,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use awb_domain::i18n::Locale;
+    use awb_security::InMemoryCredentialStore;
     use secrecy::SecretString;
 
     #[test]
@@ -332,13 +417,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_connect_authenticated_client_uses_saved_password() {
+        let tmp = test_support::TestTempDir::new("connect-saved");
+        // Nothing listens here: reaching the login step is what proves the
+        // saved password was found.
+        let wiki = Url::parse("http://127.0.0.1:9/w/api.php").unwrap();
+        let cat = Locale::En.catalog();
+        let profile_path = tmp.path().join("config.toml");
+        test_support::write_test_profile(&profile_path, "default", &wiki);
+        let store = InMemoryCredentialStore::new();
+        save_login(
+            &store,
+            "default",
+            &wiki,
+            "TestBot@bot",
+            &test_support::dummy_credential(),
+        )
+        .expect("save login");
+
+        let err = connect_authenticated_client(&wiki, &profile_path, "default", &store, cat)
+            .await
+            .err()
+            .expect("login cannot succeed without a server");
+        assert!(err.to_string().contains(cat.err_login_failed), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_connect_authenticated_client_refuses_another_wiki() {
+        let tmp = test_support::TestTempDir::new("connect-mismatch");
+        let cat = Locale::En.catalog();
+        let profile_path = tmp.path().join("config.toml");
+        let profile_wiki = Url::parse("http://127.0.0.1:9/w/api.php").unwrap();
+        test_support::write_test_profile(&profile_path, "default", &profile_wiki);
+        let store = InMemoryCredentialStore::new();
+        save_login(
+            &store,
+            "default",
+            &profile_wiki,
+            "TestBot@bot",
+            &test_support::dummy_credential(),
+        )
+        .expect("save login");
+
+        let other = Url::parse("http://127.0.0.2:9/w/api.php").unwrap();
+        let err = connect_authenticated_client(&other, &profile_path, "default", &store, cat)
+            .await
+            .err()
+            .expect("must refuse to send the password");
+        assert!(err.to_string().contains("does not match"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_saved_password_is_only_used_for_its_own_wiki() {
+        let tmp = test_support::TestTempDir::new("connect-other-file");
+        let cat = Locale::En.catalog();
+        let saved_for = Url::parse("http://127.0.0.1:9/w/api.php").unwrap();
+        let other = Url::parse("http://127.0.0.2:9/w/api.php").unwrap();
+        let store = InMemoryCredentialStore::new();
+        // Not empty, so that the checks below can find it in a message.
+        let password = test_support::random_password();
+        store.set_password("default", &password).unwrap();
+        save_login(&store, "default", &saved_for, "TestBot@bot", &password).expect("save login");
+        assert!(store.get_password("default").is_err(), "old entry removed");
+
+        save_login(&store, "default_login", &other, "Other@bot", &password).expect("save login");
+        load_login(&store, "default", &saved_for, "TestBot@bot", cat).expect("still saved");
+
+        // Another profile file can use the same profile name for another wiki.
+        let profile_path = tmp.path().join("other.toml");
+        test_support::write_test_profile(&profile_path, "default", &other);
+        let err = connect_authenticated_client(&other, &profile_path, "default", &store, cat)
+            .await
+            .err()
+            .expect("must refuse to send the password");
+        assert!(err.to_string().contains("belongs to"), "{err:#}");
+        assert!(!format!("{err:#}").contains(&password));
+
+        let err = load_login(&store, "default", &saved_for, "Other@bot", cat).unwrap_err();
+        assert!(err.to_string().contains("belongs to"), "{err:#}");
+
+        // An entry that cannot be read is reported without its content.
+        store.set_password("default_login", &password).unwrap();
+        let err = load_login(&store, "default", &saved_for, "TestBot@bot", cat).unwrap_err();
+        assert!(err.to_string().contains(cat.err_no_stored_creds));
+        assert!(!format!("{err:#}").contains(&password));
+    }
+
+    #[tokio::test]
     async fn test_connect_authenticated_client_missing_profile_and_creds() {
         let tmp = test_support::TestTempDir::new("connect");
         let wiki = Url::parse("https://en.wikipedia.org/w/api.php").unwrap();
         let cat = Locale::Fr.catalog();
 
+        let store = InMemoryCredentialStore::new();
         let missing_path = tmp.path().join("missing.toml");
-        let err = connect_authenticated_client(&wiki, &missing_path, "default", cat)
+        let err = connect_authenticated_client(&wiki, &missing_path, "default", &store, cat)
             .await
             .err()
             .expect("expected missing profile error");
@@ -346,7 +519,7 @@ mod tests {
 
         let valid_path = tmp.path().join("config.toml");
         test_support::write_test_profile(&valid_path, "default", &wiki);
-        let err = connect_authenticated_client(&wiki, &valid_path, "default", cat)
+        let err = connect_authenticated_client(&wiki, &valid_path, "default", &store, cat)
             .await
             .err()
             .expect("expected missing credentials error");

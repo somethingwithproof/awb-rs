@@ -29,7 +29,7 @@ awb-rs/
 
 ## Features
 
-- **Async client**: MediaWiki API access on the Tokio runtime, with Retry-After handling
+- **Async client**: MediaWiki API access on the Tokio runtime, with rate-limit and maxlag retries
 - **Page lists**: From a category, links to a page, a search, a file or a user's contributions
 - **Transformation engine**: Rules and general fixes, in the `awb_engine` library
 - **Bot runner**: Edit limits, dry-run and checkpoint files
@@ -127,15 +127,15 @@ cargo fmt --all
 The command line is incomplete. `list`, `login` and `o-auth setup` do
 real work. The following do not work yet:
 
-- `run` and `bot` look for the password in an in-memory store, not in the
-  keyring that `login` writes to, so they stop before editing.
-- Past that step, `run` and `bot` use fixed placeholder titles (`Test Page 1`,
-  `Test Page 2`, ...) and do not load rules from a file.
+- `run` and `bot` sign in with the password saved by `login` and open the pages
+  you list, but do not load rules from a file. They also cannot read page text
+  from MediaWiki's default response format, so they report no changes.
 - `export-log` writes an export with no events.
 - `list --source watchlist` queries the watchlist without signing in, so it
   fails.
-- `o-auth authorize` builds authorization and token URLs that are not
-  MediaWiki's OAuth 2.0 endpoints.
+- `o-auth authorize` obtains and stores an OAuth 2.0 token, but no other
+  command uses it yet. The same is true of OAuth 1.0a credentials from
+  `o-auth setup`.
 
 ### Authentication
 
@@ -147,6 +147,50 @@ awb-rs login --wiki https://en.wikipedia.org/w/api.php --username MyBot
 # OAuth 1.0a
 awb-rs o-auth setup --wiki https://en.wikipedia.org/w/api.php \
   --consumer-key YOUR_KEY --access-token YOUR_TOKEN
+
+# OAuth 2.0; register http://localhost:8080/callback as the redirect URI
+awb-rs o-auth authorize --wiki https://en.wikipedia.org/w/api.php \
+  --client-id YOUR_CLIENT_ID
+```
+
+`authorize` prints a URL to open. Nothing listens on the redirect URI, so copy
+`code` and `state` from the address bar of the page you are sent to.
+
+`run` and `bot` use bot passwords only. `--profile` names a TOML file, and
+`--auth-profile` (default `default`) picks the entry in it. Use the same name
+as `login --profile`, which is the name the password is saved under. `--wiki`
+must match the entry's `api_url`, and the wiki and username must be the ones you
+logged in with. Use the wiki's final `https` address: redirects are not followed,
+and plain `http` works only for this computer. If you logged in with an earlier
+version, run `login` again.
+
+```toml
+[preferences]
+default_profile = "default"
+theme = "system"
+diff_mode = "unified"
+diff_context_lines = 3
+auto_save_interval_secs = 30
+confirm_large_change_threshold = 500
+log_level = "info"
+
+[profiles.default]
+id = "default"
+name = "My bot"
+api_url = "https://en.wikipedia.org/w/api.php"
+default_namespaces = []
+auth_method = { type = "BotPassword", username = "MyBot@awb" }
+throttle_policy = { min_edit_interval = 12, maxlag = 5, max_retries = 3, backoff_base = 2 }
+```
+
+`run` and `bot` also need `--pages`, a text file with one page title per line.
+They stop before signing in if the file is missing or has no titles. `bot` does
+not edit pages outside the article namespace. A `bot --checkpoint` file works
+only for the same wiki, and a dry run needs its own file.
+
+```bash
+awb-rs run --wiki https://en.wikipedia.org/w/api.php --profile bot.toml \
+  --pages pages.txt --dry-run
 ```
 
 ### Listing pages
@@ -175,8 +219,8 @@ The `awb-rs` command does not use it yet.
 ## Security Model
 
 - **Credential storage**: `login` and `o-auth setup` use the OS keyring
-- **API rate limiting**: Page reads and edits that are rate limited wait for the Retry-After time and are retried; `list` is not. A maxlag response is reported as an error, not retried
-- **OAuth support**: OAuth 1.0a setup command; OAuth 2.0 authorization is incomplete
+- **API rate limiting**: Page reads and edits that get HTTP 429 or a maxlag error wait at least the Retry-After time and are retried up to `max_retries` times. `run` and `bot` stop when the retries run out, or if the server asks for more than 300 seconds. `list` does not retry
+- **OAuth support**: Setup (1.0a) and authorization (2.0) commands; editing commands do not use OAuth yet
 
 ## License
 

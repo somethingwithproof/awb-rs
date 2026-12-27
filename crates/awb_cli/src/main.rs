@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use awb_domain::i18n::{Locale, extract_cli_lang_os};
+use awb_security::KeyringCredentialStore;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 use url::Url;
@@ -67,6 +68,10 @@ enum Commands {
         #[arg(long)]
         profile: PathBuf,
 
+        /// File with the pages to work on, one title per line
+        #[arg(long)]
+        pages: PathBuf,
+
         /// Batch mode (auto-save all changes)
         #[arg(long)]
         batch: bool,
@@ -100,6 +105,10 @@ enum Commands {
         /// Profile file path (TOML)
         #[arg(long)]
         profile: PathBuf,
+
+        /// File with the pages to work on, one title per line
+        #[arg(long)]
+        pages: PathBuf,
 
         /// Maximum number of edits (default: unlimited)
         #[arg(long)]
@@ -237,16 +246,29 @@ async fn main() -> Result<()> {
         Commands::Run {
             wiki,
             profile,
+            pages,
             batch,
             dry_run,
             auth_profile,
-        } => commands::run::run(wiki, profile, batch, dry_run, auth_profile, locale).await,
+        } => {
+            let args = commands::run::RunArgs {
+                wiki,
+                profile_path: profile,
+                pages_path: pages,
+                batch,
+                dry_run,
+                auth_profile,
+                locale,
+            };
+            commands::run::run(args, &KeyringCredentialStore::new()).await
+        }
         Commands::ExportLog { format, output } => {
             commands::export::run(format, output, locale).await
         }
         Commands::Bot {
             wiki,
             profile,
+            pages,
             max_edits,
             dry_run,
             checkpoint,
@@ -255,9 +277,10 @@ async fn main() -> Result<()> {
             skip_on_warning,
             log_every_n,
         } => {
-            commands::bot::run(commands::bot::BotRunArgs {
+            let args = commands::bot::BotRunArgs {
                 wiki,
                 profile_path: profile,
+                pages_path: pages,
                 max_edits,
                 dry_run,
                 checkpoint_path: checkpoint,
@@ -266,8 +289,8 @@ async fn main() -> Result<()> {
                 skip_on_warning,
                 log_every_n,
                 locale,
-            })
-            .await
+            };
+            commands::bot::run(args, &KeyringCredentialStore::new()).await
         }
         Commands::OAuth(oauth_cmd) => match oauth_cmd {
             OAuthCommands::Setup {
@@ -344,6 +367,28 @@ mod tests {
                     .map(|s| s.to_string()),
                 Some(cat.cli_cmd_oauth_authorize.to_string())
             );
+        }
+    }
+
+    #[test]
+    fn test_run_and_bot_require_a_page_list() {
+        for name in ["run", "bot"] {
+            let args = [
+                "awb-rs",
+                name,
+                "--wiki",
+                "https://wiki.example/w/api.php",
+                "--profile",
+                "bot.toml",
+            ];
+            let err = localized_command(Locale::En)
+                .try_get_matches_from(args)
+                .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+            assert!(err.to_string().contains("--pages"), "{err}");
+            localized_command(Locale::En)
+                .try_get_matches_from(args.into_iter().chain(["--pages", "pages.txt"]))
+                .expect("accepted with a page list");
         }
     }
 
