@@ -119,13 +119,14 @@ fn load_login(
     Ok(saved.password)
 }
 
+/// Returns the signed-in client, the password to redact, and the name of the account.
 pub(crate) async fn connect_authenticated_client(
     wiki: &Url,
     profile_path: &Path,
     auth_profile: &str,
     cred_store: &dyn CredentialPort,
     cat: &Catalog,
-) -> Result<(ReqwestMwClient, String)> {
+) -> Result<(ReqwestMwClient, String, String)> {
     // Load profile
     let config_store = TomlConfigStore::new(profile_path);
     let profile = config_store
@@ -151,7 +152,15 @@ pub(crate) async fn connect_authenticated_client(
 
     authenticate_client(&client, &profile.auth_method, &password, cat).await?;
 
-    Ok((client, password))
+    let account = account_name(username);
+    Ok((client, password, account))
+}
+
+/// The account of a bot password name such as `Example_bot@awb`, as pages name it in
+/// `{{bots}}`.
+fn account_name(username: &str) -> String {
+    let account = username.split('@').next().unwrap_or(username);
+    account.replace('_', " ").trim().to_string()
 }
 
 #[cfg(test)]
@@ -225,11 +234,13 @@ pub(crate) mod test_support {
     }
 
     pub(crate) struct MockMwClient {
-        pages: HashMap<String, PageContent>,
+        pub(crate) pages: HashMap<String, PageContent>,
         pub(crate) fail_login: bool,
         pub(crate) fail_csrf: bool,
         pub(crate) fail_edit: bool,
         pub(crate) asks_for_long_delay: bool,
+        pub(crate) has_messages: bool,
+        pub(crate) edits: std::sync::atomic::AtomicUsize,
     }
 
     impl MockMwClient {
@@ -240,6 +251,8 @@ pub(crate) mod test_support {
                 fail_csrf: false,
                 fail_edit: false,
                 asks_for_long_delay: false,
+                has_messages: false,
+                edits: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -283,6 +296,10 @@ pub(crate) mod test_support {
             Ok(())
         }
 
+        async fn has_new_messages(&self) -> Result<bool, MwApiError> {
+            Ok(self.has_messages)
+        }
+
         async fn fetch_csrf_token(&self) -> Result<String, MwApiError> {
             if self.fail_csrf {
                 return Err(MwApiError::ApiError {
@@ -316,6 +333,7 @@ pub(crate) mod test_support {
                     info: "cannot edit".to_string(),
                 });
             }
+            self.edits.fetch_add(1, Ordering::Relaxed);
             Ok(EditResponse {
                 result: "Success".to_string(),
                 new_revid: Some(4242),
@@ -418,6 +436,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_authenticated_client_uses_saved_password() {
+        assert_eq!(account_name("Example_bot@awb"), "Example bot");
+        assert_eq!(account_name("Example"), "Example");
+
         let tmp = test_support::TestTempDir::new("connect-saved");
         // Nothing listens here: reaching the login step is what proves the
         // saved password was found.

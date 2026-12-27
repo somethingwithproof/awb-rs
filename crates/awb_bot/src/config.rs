@@ -34,6 +34,14 @@ pub struct BotConfig {
     #[serde(default = "default_skip_cosmetic_only")]
     pub skip_cosmetic_only: bool,
 
+    /// Skip edits that change a lot of text. Default: true.
+    #[serde(default = "default_true")]
+    pub skip_large_changes: bool,
+
+    /// Stop when the account has new talk page messages. Default: true.
+    #[serde(default = "default_true")]
+    pub stop_on_new_messages: bool,
+
     /// Bot username for {{bots}}/{{nobots}} policy compliance
     pub bot_name: String,
 
@@ -65,6 +73,10 @@ fn default_skip_cosmetic_only() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for BotConfig {
     fn default() -> Self {
         Self {
@@ -80,6 +92,8 @@ impl Default for BotConfig {
             log_every_n: 10,
             dry_run: false,
             skip_cosmetic_only: default_skip_cosmetic_only(),
+            skip_large_changes: true,
+            stop_on_new_messages: true,
             bot_name: "AWB-RS".to_string(),
             allowed_namespaces: {
                 let mut ns = std::collections::HashSet::new();
@@ -145,6 +159,20 @@ impl BotConfig {
     #[must_use]
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
+        self
+    }
+
+    /// Set whether to skip edits that change a lot of text
+    #[must_use]
+    pub fn with_skip_large_changes(mut self, skip: bool) -> Self {
+        self.skip_large_changes = skip;
+        self
+    }
+
+    /// Set whether to stop when the account has new talk page messages
+    #[must_use]
+    pub fn with_stop_on_new_messages(mut self, stop: bool) -> Self {
+        self.stop_on_new_messages = stop;
         self
     }
 

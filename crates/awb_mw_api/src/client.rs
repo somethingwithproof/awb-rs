@@ -18,9 +18,16 @@ pub struct EditRequest {
     pub summary: String,
     pub minor: bool,
     pub bot: bool,
+    /// The revision that `text` was made from.
+    pub base_revision: RevisionId,
     pub base_timestamp: String,
     pub start_timestamp: String,
     pub section: Option<u32>,
+}
+
+/// Formats a time for an edit request. MediaWiki refuses fractions of a second.
+pub fn edit_timestamp(time: chrono::DateTime<chrono::Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -104,6 +111,8 @@ pub trait MediaWikiClient: Send + Sync {
     ) -> Result<Vec<String>, MwApiError>;
     async fn search_pages(&self, query: &str, limit: u32) -> Result<Vec<String>, MwApiError>;
     async fn get_backlinks(&self, title: &str, limit: u32) -> Result<Vec<String>, MwApiError>;
+    /// Whether the account has unread messages on its talk page.
+    async fn has_new_messages(&self) -> Result<bool, MwApiError>;
 }
 
 pub struct ReqwestMwClient {
@@ -367,6 +376,10 @@ impl MediaWikiClient for ReqwestMwClient {
                 ("token".to_string(), csrf),
                 ("basetimestamp".to_string(), edit.base_timestamp.clone()),
                 ("starttimestamp".to_string(), edit.start_timestamp.clone()),
+                ("baserevid".to_string(), edit.base_revision.0.to_string()),
+                // Never create a page, and never edit after the login was lost.
+                ("nocreate".to_string(), "1".to_string()),
+                ("assert".to_string(), "user".to_string()),
                 ("format".to_string(), "json".to_string()),
                 ("maxlag".to_string(), self.throttle.maxlag().to_string()),
             ];
@@ -417,9 +430,17 @@ impl MediaWikiClient for ReqwestMwClient {
                 };
             }
 
+            // A captcha or an edit filter refuses an edit without an "error" object.
             let edit_resp = &resp["edit"];
+            let result = edit_resp["result"].as_str().unwrap_or("").to_string();
+            if result != "Success" {
+                return Err(MwApiError::ApiError {
+                    code: "notsaved".into(),
+                    info: format!("The wiki did not save the edit: {edit_resp}"),
+                });
+            }
             return Ok(EditResponse {
-                result: edit_resp["result"].as_str().unwrap_or("").to_string(),
+                result,
                 new_revid: edit_resp["newrevid"].as_u64(),
                 new_timestamp: edit_resp["newtimestamp"].as_str().map(String::from),
             });
@@ -608,6 +629,44 @@ impl MediaWikiClient for ReqwestMwClient {
         Ok(titles)
     }
 
+    async fn has_new_messages(&self) -> Result<bool, MwApiError> {
+        let params: Vec<(String, String)> = [
+            ("action", "query"),
+            ("meta", "userinfo"),
+            ("uiprop", "hasmsg"),
+            ("assert", "user"),
+            ("format", "json"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .to_vec();
+
+        let resp: serde_json::Value = self
+            .retry_policy
+            .execute(|| async {
+                let builder = self.http.get(self.api_url.as_str()).query(&params);
+                let builder = self
+                    .apply_auth(builder, "GET", self.api_url.as_str(), &params)
+                    .await?;
+                read_api_response(builder.send().await?).await
+            })
+            .await?;
+
+        if let Some(error) = resp.get("error") {
+            let code = error["code"].as_str().unwrap_or("unknown").to_string();
+            let info = error["info"].as_str().unwrap_or("").to_string();
+            return Err(MwApiError::ApiError { code, info });
+        }
+        let user = resp["query"]["userinfo"]
+            .as_object()
+            .ok_or_else(|| MwApiError::ApiError {
+                code: "nouserinfo".into(),
+                info: "No user information returned".into(),
+            })?;
+        // The default format has the key only if there are messages; formatversion=2
+        // always has it, as a boolean.
+        Ok(user.get("messages").is_some_and(|m| m != false))
+    }
+
     async fn get_backlinks(&self, title: &str, limit: u32) -> Result<Vec<String>, MwApiError> {
         let mut titles = Vec::new();
         let mut continue_token: Option<String> = None;
@@ -785,6 +844,12 @@ mod tests {
     }
 
     #[test]
+    fn test_edit_timestamp_has_whole_seconds() {
+        let time = chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        assert_eq!(edit_timestamp(time), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
     fn test_edit_request_construction() {
         let title = Title {
             namespace: Namespace(0),
@@ -798,6 +863,7 @@ mod tests {
             summary: "Test edit".to_string(),
             minor: true,
             bot: true,
+            base_revision: RevisionId(1),
             base_timestamp: "2024-01-01T00:00:00Z".to_string(),
             start_timestamp: "2024-01-01T00:01:00Z".to_string(),
             section: Some(1),

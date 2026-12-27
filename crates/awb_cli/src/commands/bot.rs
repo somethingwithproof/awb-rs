@@ -19,7 +19,9 @@ pub struct BotRunArgs {
     pub wiki: Url,
     pub profile_path: PathBuf,
     pub pages_path: PathBuf,
-    pub max_edits: Option<u32>,
+    pub max_edits: u32,
+    pub allow_large_changes: bool,
+    pub ignore_talk_messages: bool,
     pub dry_run: bool,
     pub checkpoint_path: Option<PathBuf>,
     pub auth_profile: String,
@@ -84,9 +86,7 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
         cat.label_mode,
         mode_label(args.dry_run, cat)
     ));
-    if let Some(max) = args.max_edits {
-        super::emit_stdout_line(&format!("{}: {}", cat.label_max_edits, max));
-    }
+    super::emit_stdout_line(&format!("{}: {}", cat.label_max_edits, args.max_edits));
     super::emit_stdout_line("");
 
     // Before signing in, so that a bad list stops the run early.
@@ -96,7 +96,7 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
         .map(|title| title.name)
         .collect();
 
-    let (client, password) = super::connect_authenticated_client(
+    let (client, password, account) = super::connect_authenticated_client(
         &args.wiki,
         &args.profile_path,
         &args.auth_profile,
@@ -110,12 +110,13 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
     ));
 
-    execute_bot_run(client, password, &args, pages, &report_path, cat).await
+    execute_bot_run(client, password, account, &args, pages, &report_path, cat).await
 }
 
 async fn execute_bot_run<C: MediaWikiClient>(
     client: C,
     password: String,
+    account: String,
     args: &BotRunArgs,
     pages: Vec<String>,
     report_path: &Path,
@@ -136,15 +137,15 @@ async fn execute_bot_run<C: MediaWikiClient>(
     println!();
 
     // Configure bot
-    let mut bot_config = BotConfig::new()
+    let bot_config = BotConfig::new()
+        .with_bot_name(account)
+        .with_max_edits(args.max_edits)
+        .with_skip_large_changes(!args.allow_large_changes)
+        .with_stop_on_new_messages(!args.ignore_talk_messages)
         .with_skip_no_change(args.skip_no_change)
         .with_skip_on_warning(args.skip_on_warning)
         .with_log_every_n(args.log_every_n)
         .with_dry_run(args.dry_run);
-
-    if let Some(max) = args.max_edits {
-        bot_config = bot_config.with_max_edits(max);
-    }
 
     // Load or create checkpoint
     let mode = if args.dry_run { "dry run" } else { "edits" };
@@ -287,7 +288,9 @@ mod tests {
             wiki: wiki.clone(),
             profile_path: missing,
             pages_path: pages.clone(),
-            max_edits: Some(5),
+            max_edits: 5,
+            allow_large_changes: false,
+            ignore_talk_messages: false,
             dry_run: true,
             checkpoint_path: None,
             auth_profile: "default".to_string(),
@@ -308,7 +311,9 @@ mod tests {
             wiki: wiki.clone(),
             profile_path: valid.clone(),
             pages_path: pages.clone(),
-            max_edits: None,
+            max_edits: 25,
+            allow_large_changes: false,
+            ignore_talk_messages: false,
             dry_run: false,
             checkpoint_path: None,
             auth_profile: "bot-main".to_string(),
@@ -329,7 +334,9 @@ mod tests {
             wiki,
             profile_path: valid,
             pages_path: pages,
-            max_edits: None,
+            max_edits: 25,
+            allow_large_changes: false,
+            ignore_talk_messages: false,
             dry_run: false,
             checkpoint_path: None,
             auth_profile: "bot-main".to_string(),
@@ -363,7 +370,9 @@ mod tests {
             wiki: wiki.clone(),
             profile_path: tmp.path().join("profiles.toml"),
             pages_path: tmp.path().join("pages.txt"),
-            max_edits: Some(5),
+            max_edits: 5,
+            allow_large_changes: false,
+            ignore_talk_messages: false,
             dry_run: true,
             checkpoint_path: Some(ckpt_path.clone()),
             auth_profile: "default".to_string(),
@@ -376,6 +385,7 @@ mod tests {
         execute_bot_run(
             client,
             crate::commands::test_support::dummy_credential(),
+            "Example bot".to_string(),
             &args,
             vec!["Page 1".to_string(), "Page 2".to_string()],
             &report_path,
@@ -394,6 +404,7 @@ mod tests {
         execute_bot_run(
             client2,
             crate::commands::test_support::dummy_credential(),
+            "Example bot".to_string(),
             &args,
             vec!["Page 1".to_string(), "Page 2".to_string()],
             &report_path2,
@@ -411,6 +422,7 @@ mod tests {
         let err = execute_bot_run(
             MockMwClient::new(),
             crate::commands::test_support::dummy_credential(),
+            "Example bot".to_string(),
             &args,
             vec!["Page 1".to_string()],
             &report_path2,

@@ -22,6 +22,9 @@ struct Cli {
     command: Commands,
 }
 
+/// Edits that `bot` and `run --batch` save before they stop.
+const DEFAULT_MAX_EDITS: u32 = 25;
+
 #[derive(Subcommand)]
 enum Commands {
     /// Login to a MediaWiki instance
@@ -72,9 +75,21 @@ enum Commands {
         #[arg(long)]
         pages: PathBuf,
 
-        /// Batch mode (auto-save all changes)
+        /// Batch mode (save without asking)
         #[arg(long)]
         batch: bool,
+
+        /// Maximum number of edits in batch mode
+        #[arg(long, default_value_t = DEFAULT_MAX_EDITS)]
+        max_edits: u32,
+
+        /// Save changes that add and remove more than 500 bytes in total, in batch mode
+        #[arg(long)]
+        allow_large_changes: bool,
+
+        /// Go on when the account has new talk page messages, in batch mode
+        #[arg(long)]
+        ignore_talk_messages: bool,
 
         /// Dry-run mode (show diffs without saving)
         #[arg(long)]
@@ -110,9 +125,17 @@ enum Commands {
         #[arg(long)]
         pages: PathBuf,
 
-        /// Maximum number of edits (default: unlimited)
+        /// Maximum number of edits
+        #[arg(long, default_value_t = DEFAULT_MAX_EDITS)]
+        max_edits: u32,
+
+        /// Save changes that add and remove more than 500 bytes in total
         #[arg(long)]
-        max_edits: Option<u32>,
+        allow_large_changes: bool,
+
+        /// Go on when the account has new talk page messages
+        #[arg(long)]
+        ignore_talk_messages: bool,
 
         /// Dry-run mode (show diffs without saving)
         #[arg(long)]
@@ -248,6 +271,9 @@ async fn main() -> Result<()> {
             profile,
             pages,
             batch,
+            max_edits,
+            allow_large_changes,
+            ignore_talk_messages,
             dry_run,
             auth_profile,
         } => {
@@ -256,6 +282,9 @@ async fn main() -> Result<()> {
                 profile_path: profile,
                 pages_path: pages,
                 batch,
+                max_edits,
+                allow_large_changes,
+                ignore_talk_messages,
                 dry_run,
                 auth_profile,
                 locale,
@@ -270,6 +299,8 @@ async fn main() -> Result<()> {
             profile,
             pages,
             max_edits,
+            allow_large_changes,
+            ignore_talk_messages,
             dry_run,
             checkpoint,
             auth_profile,
@@ -282,6 +313,8 @@ async fn main() -> Result<()> {
                 profile_path: profile,
                 pages_path: pages,
                 max_edits,
+                allow_large_changes,
+                ignore_talk_messages,
                 dry_run,
                 checkpoint_path: checkpoint,
                 auth_profile,

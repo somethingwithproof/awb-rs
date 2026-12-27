@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Thomas Vincent <thomasvincent@gmail.com>
 // SPDX-License-Identifier: MIT
 
+use awb_domain::diff::DiffOp;
 use awb_domain::rules::{RuleKind, RuleSet};
 use awb_domain::session::EditPlan;
 use awb_domain::types::PageContent;
@@ -31,6 +32,42 @@ enum CompiledRule {
         id: uuid::Uuid,
         comment: Option<String>,
     },
+}
+
+/// Edits that change more text than this get a warning.
+const LARGE_CHANGE_BYTES: usize = 500;
+
+/// Returns a warning if the edit adds and removes too much text in total. The size of
+/// the page is no measure for this, as a rewrite can keep it the same.
+pub fn large_change(diff_ops: &[DiffOp]) -> Option<Warning> {
+    let (mut old, mut new) = (String::new(), String::new());
+    for op in diff_ops {
+        match op {
+            DiffOp::Equal { .. } => {}
+            DiffOp::Insert { text, .. } => new.push_str(text),
+            DiffOp::Delete { text, .. } => old.push_str(text),
+            DiffOp::Replace {
+                old_text, new_text, ..
+            } => {
+                old.push_str(old_text);
+                new.push_str(new_text);
+            }
+        }
+    }
+    // Lines are whole paragraphs in wikitext, so count the words that changed in them.
+    let (mut added, mut removed) = (0, 0);
+    for change in similar::TextDiff::from_words(&old, &new).iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Equal => {}
+            similar::ChangeTag::Insert => added += change.value().len(),
+            similar::ChangeTag::Delete => removed += change.value().len(),
+        }
+    }
+    (added + removed > LARGE_CHANGE_BYTES).then_some(Warning::LargeChange {
+        added,
+        removed,
+        threshold: LARGE_CHANGE_BYTES,
+    })
 }
 
 pub struct TransformEngine {
@@ -175,23 +212,15 @@ impl TransformEngine {
         masked.masked = text;
         let final_text = masked.unmask();
 
+        // Compute diff
+        let diff_ops = crate::diff_engine::compute_diff(&page.wikitext, &final_text);
+
         // Check for warnings
         if final_text == page.wikitext {
             warnings.push(Warning::NoChange);
         } else {
-            let added = final_text.len().saturating_sub(page.wikitext.len());
-            let removed = page.wikitext.len().saturating_sub(final_text.len());
-            if added + removed > 500 {
-                warnings.push(Warning::LargeChange {
-                    added,
-                    removed,
-                    threshold: 500,
-                });
-            }
+            warnings.extend(large_change(&diff_ops));
         }
-
-        // Compute diff
-        let diff_ops = crate::diff_engine::compute_diff(&page.wikitext, &final_text);
 
         // Build summary
         let summary = if summaries.is_empty() {
@@ -360,6 +389,17 @@ mod tests {
                 .iter()
                 .any(|w| matches!(w, Warning::LargeChange { .. }))
         );
+    }
+
+    #[test]
+    fn test_large_change_counts_changed_text() {
+        let diff = crate::diff_engine::compute_diff;
+        let paragraph = "word ".repeat(400);
+
+        // A small fix in a long paragraph is a small change.
+        assert!(large_change(&diff(&paragraph, &format!("{paragraph}more"))).is_none());
+        // A rewrite of the same length is not.
+        assert!(large_change(&diff(&paragraph, &"text ".repeat(400))).is_some());
     }
 
     #[test]

@@ -3,15 +3,19 @@
 
 use anyhow::{Context, Result};
 use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
-use awb_domain::types::Title;
+use awb_domain::types::{Namespace, Title};
+use awb_domain::warnings::Warning;
+use awb_engine::bot_policy::{BotPolicyResult, check_bot_allowed};
 use awb_engine::diff_engine::{compute_diff, to_unified};
-use awb_mw_api::client::{EditRequest, MediaWikiClient};
+use awb_engine::transform::large_change;
+use awb_mw_api::client::{EditRequest, MediaWikiClient, edit_timestamp};
 use awb_security::CredentialPort;
 use chrono::Utc;
 use console::style;
 use dialoguer::Select;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use url::Url;
 
 fn mode_label(batch: bool, dry_run: bool, cat: &Catalog) -> console::StyledObject<&'static str> {
@@ -30,50 +34,49 @@ pub struct RunArgs {
     pub profile_path: PathBuf,
     pub pages_path: PathBuf,
     pub batch: bool,
+    pub max_edits: u32,
+    pub allow_large_changes: bool,
+    pub ignore_talk_messages: bool,
     pub dry_run: bool,
     pub auth_profile: String,
     pub locale: Locale,
 }
 
 pub async fn run(args: RunArgs, cred_store: &dyn CredentialPort) -> Result<()> {
-    let RunArgs {
-        wiki,
-        profile_path,
-        pages_path,
-        batch,
-        dry_run,
-        auth_profile,
-        locale,
-    } = args;
-    let cat = locale.catalog();
+    let cat = args.locale.catalog();
     super::emit_stdout_line(&format!("{}", style(cat.run_title).bold().cyan()));
-    super::emit_stdout_line(&format!("{}: {}", cat.label_wiki, wiki));
+    super::emit_stdout_line(&format!("{}: {}", cat.label_wiki, args.wiki));
     super::emit_stdout_line(&format!(
         "{}: {}",
         cat.label_profile,
-        profile_path.display()
+        args.profile_path.display()
     ));
     super::emit_stdout_line(&format!(
         "{}: {}",
         cat.label_mode,
-        mode_label(batch, dry_run, cat)
+        mode_label(args.batch, args.dry_run, cat)
     ));
     super::emit_stdout_line("");
 
     // Before signing in, so that a bad list stops the run early.
-    let titles = super::list::read_page_list(&pages_path, cat).await?;
+    let titles = super::list::read_page_list(&args.pages_path, cat).await?;
 
-    let (client, _password) =
-        super::connect_authenticated_client(&wiki, &profile_path, &auth_profile, cred_store, cat)
-            .await?;
+    let (client, _password, account) = super::connect_authenticated_client(
+        &args.wiki,
+        &args.profile_path,
+        &args.auth_profile,
+        cred_store,
+        cat,
+    )
+    .await?;
 
-    run_workflow(&client, batch, dry_run, &titles, cat).await
+    run_workflow(&client, &args, &account, &titles, cat).await
 }
 
 async fn run_workflow<C: MediaWikiClient>(
     client: &C,
-    batch: bool,
-    dry_run: bool,
+    args: &RunArgs,
+    account: &str,
     titles: &[Title],
     cat: &Catalog,
 ) -> Result<()> {
@@ -94,8 +97,26 @@ async fn run_workflow<C: MediaWikiClient>(
 
     let mut saved_count = 0;
     let mut skipped_count = 0;
+    let unattended = args.batch && !args.dry_run;
+    let mut messages_checked: Option<Instant> = None;
 
     for title in titles {
+        if unattended && saved_count >= args.max_edits {
+            pb.println(format!("Stopping: maximum edits reached ({saved_count})"));
+            break;
+        }
+        // People report problems on the talk page of the account.
+        if unattended
+            && !args.ignore_talk_messages
+            && messages_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            if client.has_new_messages().await? {
+                pb.println("Stopping: the account has new talk page messages");
+                break;
+            }
+            messages_checked = Some(Instant::now());
+        }
+
         pb.set_message(title.display.clone());
 
         // Fetch page
@@ -121,6 +142,18 @@ async fn run_workflow<C: MediaWikiClient>(
             }
         };
 
+        let excluded = match check_bot_allowed(&page.wikitext, account) {
+            _ if page.title.namespace != Namespace::MAIN => Some("not an article".to_string()),
+            BotPolicyResult::Denied { reason } => Some(reason),
+            BotPolicyResult::Allowed => None,
+        };
+        if let Some(reason) = excluded {
+            print_skipped(&pb, title, &reason, cat);
+            skipped_count += 1;
+            pb.inc(1);
+            continue;
+        }
+
         // Apply transformations (simplified - in real usage would use awb_engine rules)
         let new_text = apply_simple_transform(&page.wikitext);
 
@@ -145,7 +178,7 @@ async fn run_workflow<C: MediaWikiClient>(
             style(fmt1(cat.msg_diff_for, "page", &title.display)).bold()
         ));
         pb.println(style("─".repeat(60)).dim().to_string());
-        for line in unified_diff.lines().take(20) {
+        for line in unified_diff.lines() {
             if line.starts_with('+') {
                 pb.println(style(line).green().to_string());
             } else if line.starts_with('-') {
@@ -156,15 +189,26 @@ async fn run_workflow<C: MediaWikiClient>(
         }
         pb.println(style("─".repeat(60)).dim().to_string());
 
+        if args.batch
+            && !args.allow_large_changes
+            && let Some(Warning::LargeChange { added, removed, .. }) = large_change(&diff_ops)
+        {
+            let reason = format!("large change: {added} bytes added, {removed} removed");
+            print_skipped(&pb, title, &reason, cat);
+            skipped_count += 1;
+            pb.inc(1);
+            continue;
+        }
+
         // Decide action
-        let should_save = if dry_run {
+        let should_save = if args.dry_run {
             pb.println(format!(
                 "  {} {}\n",
                 style("ℹ").cyan(),
                 cat.msg_dry_run_skip
             ));
             false
-        } else if batch {
+        } else if args.batch {
             pb.println(format!(
                 "  {} {}\n",
                 style("✓").green(),
@@ -177,7 +221,7 @@ async fn run_workflow<C: MediaWikiClient>(
             let selection = Select::new()
                 .with_prompt(cat.prompt_action)
                 .items(&choices)
-                .default(0)
+                .default(1)
                 .interact()
                 .context(cat.err_read_user_input)?;
 
@@ -200,8 +244,9 @@ async fn run_workflow<C: MediaWikiClient>(
                 summary: "AWB-RS automated edit".to_string(),
                 minor: true,
                 bot: true,
-                base_timestamp: page.timestamp.to_rfc3339(),
-                start_timestamp: Utc::now().to_rfc3339(),
+                base_revision: page.revision,
+                base_timestamp: edit_timestamp(page.timestamp),
+                start_timestamp: edit_timestamp(Utc::now()),
                 section: None,
             };
 
@@ -220,7 +265,7 @@ async fn run_workflow<C: MediaWikiClient>(
                     ));
                     saved_count += 1;
                 }
-                Err(e) if e.is_server_delay() => return Err(e.into()),
+                Err(e) if e.is_server_delay() || e.is_account_failure() => return Err(e.into()),
                 Err(e) => {
                     pb.println(format!(
                         "  {} {}",
@@ -263,6 +308,14 @@ async fn run_workflow<C: MediaWikiClient>(
     Ok(())
 }
 
+fn print_skipped(pb: &ProgressBar, title: &Title, reason: &str, cat: &Catalog) {
+    pb.println(format!(
+        "  {} {} ({reason})",
+        style("→").yellow(),
+        fmt1(cat.msg_skipped_page, "page", &title.display)
+    ));
+}
+
 fn apply_simple_transform(wikitext: &str) -> String {
     // Simple example transformation: fix double spaces
     wikitext.replace("  ", " ")
@@ -272,8 +325,83 @@ fn apply_simple_transform(wikitext: &str) -> String {
 mod tests {
     use super::*;
     use crate::commands::test_support::{MockMwClient, TestTempDir, write_test_profile};
-    use awb_domain::types::Namespace;
     use awb_security::InMemoryCredentialStore;
+
+    fn test_args(batch: bool, dry_run: bool) -> RunArgs {
+        RunArgs {
+            wiki: Url::parse("https://wiki.example/api.php").unwrap(),
+            profile_path: PathBuf::new(),
+            pages_path: PathBuf::new(),
+            batch,
+            max_edits: 25,
+            allow_large_changes: false,
+            ignore_talk_messages: false,
+            dry_run,
+            auth_profile: "default".to_string(),
+            locale: Locale::En,
+        }
+    }
+
+    /// Runs in batch mode and returns the number of saved edits.
+    async fn batch_edits(client: MockMwClient, args: RunArgs, pages: &[&str]) -> usize {
+        let titles: Vec<Title> = pages
+            .iter()
+            .map(|page| Title::new(Namespace::MAIN, *page))
+            .collect();
+        run_workflow(&client, &args, "Example bot", &titles, Locale::En.catalog())
+            .await
+            .expect("batch workflow succeeds");
+        client.edits.into_inner()
+    }
+
+    #[tokio::test]
+    async fn test_batch_skips_pages_that_exclude_bots() {
+        for (text, edits) in [
+            ("a  b", 1),
+            ("{{nobots}} a  b", 0),
+            ("{{bots|deny=Example bot}} a  b", 0),
+            ("{{bots|deny=Other bot}} a  b", 1),
+        ] {
+            let mut client = MockMwClient::new();
+            client.add_page("Page", text);
+            let saved = batch_edits(client, test_args(true, false), &["Page"]).await;
+            assert_eq!(saved, edits, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_batch_edits_articles_only() {
+        let mut client = MockMwClient::new();
+        client.add_page("Talk:Page", "a  b");
+        client.pages.get_mut("Talk:Page").unwrap().title.namespace = Namespace(1);
+        let saved = batch_edits(client, test_args(true, false), &["Talk:Page"]).await;
+        assert_eq!(saved, 0);
+    }
+
+    #[tokio::test]
+    async fn test_batch_limits() {
+        let long = "a  ".repeat(600);
+        for (max_edits, allow_large_changes, has_messages, ignore_talk_messages, edits) in [
+            (25, false, false, false, 2),
+            (1, false, false, false, 1),
+            (25, true, false, false, 3),
+            (25, false, true, false, 0),
+            (25, false, true, true, 2),
+        ] {
+            let mut client = MockMwClient::new();
+            client.has_messages = has_messages;
+            client.add_page("A", "a  b");
+            client.add_page("B", "a  b");
+            client.add_page("Long", &long);
+            let args = RunArgs {
+                max_edits,
+                allow_large_changes,
+                ignore_talk_messages,
+                ..test_args(true, false)
+            };
+            assert_eq!(batch_edits(client, args, &["A", "B", "Long"]).await, edits);
+        }
+    }
 
     #[test]
     fn test_mode_label_variants() {
@@ -324,6 +452,9 @@ mod tests {
                     profile_path: missing.clone(),
                     pages_path: pages.clone(),
                     batch,
+                    max_edits: 25,
+                    allow_large_changes: false,
+                    ignore_talk_messages: false,
                     dry_run,
                     auth_profile: "default".to_string(),
                     locale,
@@ -344,6 +475,9 @@ mod tests {
                 profile_path: valid.clone(),
                 pages_path: pages.clone(),
                 batch: false,
+                max_edits: 25,
+                allow_large_changes: false,
+                ignore_talk_messages: false,
                 dry_run: true,
                 auth_profile: "bot-main".to_string(),
                 locale: Locale::Es,
@@ -362,6 +496,9 @@ mod tests {
                 profile_path: valid,
                 pages_path: pages,
                 batch: true,
+                max_edits: 25,
+                allow_large_changes: false,
+                ignore_talk_messages: false,
                 dry_run: false,
                 auth_profile: "bot-main".to_string(),
                 locale: Locale::En,
@@ -379,9 +516,15 @@ mod tests {
         client.asks_for_long_delay = true;
         let titles = vec![Title::new(Namespace::MAIN, "Page")];
 
-        let err = run_workflow(&client, true, false, &titles, Locale::En.catalog())
-            .await
-            .unwrap_err();
+        let err = run_workflow(
+            &client,
+            &test_args(true, false),
+            "Example bot",
+            &titles,
+            Locale::En.catalog(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("not retrying"), "{err}");
     }
 
@@ -398,19 +541,37 @@ mod tests {
         ];
 
         // Dry-run exercises diff rendering, no-change, fetch error, and dry-run skip
-        run_workflow(&client, false, true, &titles, Locale::De.catalog())
-            .await
-            .expect("dry-run workflow succeeds");
+        run_workflow(
+            &client,
+            &test_args(false, true),
+            "Example bot",
+            &titles,
+            Locale::De.catalog(),
+        )
+        .await
+        .expect("dry-run workflow succeeds");
 
         // Batch mode exercises auto-save success
-        run_workflow(&client, true, false, &titles, Locale::Ja.catalog())
-            .await
-            .expect("batch workflow succeeds");
+        run_workflow(
+            &client,
+            &test_args(true, false),
+            "Example bot",
+            &titles,
+            Locale::Ja.catalog(),
+        )
+        .await
+        .expect("batch workflow succeeds");
 
         // Batch mode with edit failure exercises failed save path
         client.fail_edit = true;
-        run_workflow(&client, true, false, &titles, Locale::Fr.catalog())
-            .await
-            .expect("batch workflow handles edit error");
+        run_workflow(
+            &client,
+            &test_args(true, false),
+            "Example bot",
+            &titles,
+            Locale::Fr.catalog(),
+        )
+        .await
+        .expect("batch workflow handles edit error");
     }
 }

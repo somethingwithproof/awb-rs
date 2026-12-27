@@ -4,9 +4,11 @@
 use crate::checkpoint::Checkpoint;
 use crate::config::BotConfig;
 use crate::report::{BotReport, PageAction, PageResult};
-use awb_domain::types::{Namespace, Title};
+use awb_domain::session::EditPlan;
+use awb_domain::types::{Namespace, PageContent, Title};
+use awb_domain::warnings::Warning;
 use awb_engine::transform::TransformEngine;
-use awb_mw_api::client::{EditRequest, MediaWikiClient};
+use awb_mw_api::client::{EditRequest, MediaWikiClient, edit_timestamp};
 use awb_mw_api::error::MwApiError;
 use awb_security::redact_secrets;
 use awb_telemetry::TelemetryEvent;
@@ -14,7 +16,7 @@ use chrono::Utc;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::signal;
 
@@ -27,6 +29,10 @@ pub enum BotError {
     /// requests may be made.
     #[error("Stopping: {0}")]
     ServerDelay(String),
+
+    /// The account cannot edit now, for example because it is blocked.
+    #[error("Stopping: {0}")]
+    AccountFailure(String),
 
     #[error("Engine error: {0}")]
     EngineError(String),
@@ -46,6 +52,8 @@ pub enum BotError {
     #[error("Interrupted by signal")]
     Interrupted,
 }
+
+const MESSAGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Bot runner for fully autonomous editing
 pub struct BotRunner<C: MediaWikiClient> {
@@ -90,6 +98,8 @@ impl<C: MediaWikiClient> BotRunner<C> {
         let message = self.redact_error_message(&error.to_string());
         if error.is_server_delay() {
             BotError::ServerDelay(message)
+        } else if error.is_account_failure() {
+            BotError::AccountFailure(message)
         } else {
             BotError::ApiError(message)
         }
@@ -136,6 +146,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
         });
 
         let mut pages_since_save: u32 = 0;
+        let mut messages_checked: Option<Instant> = None;
 
         for (index, page_title) in self.pages.iter().enumerate() {
             // Identity-based resume: skip pages already completed in a previous run.
@@ -160,6 +171,29 @@ impl<C: MediaWikiClient> BotRunner<C> {
                 return Err(BotError::Interrupted);
             }
 
+            // People report problems on the talk page of the account.
+            if self.config.stop_on_new_messages
+                && !self.config.dry_run
+                && messages_checked.is_none_or(|at| at.elapsed() >= MESSAGE_CHECK_INTERVAL)
+            {
+                match self.client.has_new_messages().await {
+                    Ok(false) => messages_checked = Some(Instant::now()),
+                    Ok(true) => {
+                        let reason = "The account has new talk page messages".to_string();
+                        tracing::info!("Stopping bot: {}", reason);
+                        self.persist_checkpoint().await;
+                        self.report.finalize(false, Some(reason));
+                        return Ok(self.report.clone());
+                    }
+                    Err(e) => {
+                        let e = self.api_error(e);
+                        self.persist_checkpoint().await;
+                        self.report.finalize(false, Some(e.to_string()));
+                        return Err(e);
+                    }
+                }
+            }
+
             // Process page
             let page_span = tracing::info_span!(
                 "process_page",
@@ -177,7 +211,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
                     self.checkpoint
                         .record_page(page_title.clone(), edited, skipped, errored);
                 }
-                Err(e @ BotError::ServerDelay(_)) => {
+                Err(e @ (BotError::ServerDelay(_) | BotError::AccountFailure(_))) => {
                     // The page stays unrecorded so a resumed run picks it up.
                     self.persist_checkpoint().await;
                     self.report.finalize(false, Some(e.to_string()));
@@ -236,15 +270,57 @@ impl<C: MediaWikiClient> BotRunner<C> {
         Ok(self.report.clone())
     }
 
-    fn namespace_skipped(page_title: &str, namespace: Namespace) -> PageResult {
+    fn skipped(page_title: &str, reason: String, warnings: Vec<String>) -> PageResult {
         PageResult {
             title: page_title.to_string(),
             action: PageAction::Skipped,
-            diff_summary: Some(format!("Namespace {namespace:?} not in allowed list")),
-            warnings: vec![],
+            diff_summary: Some(reason),
+            warnings,
             error: None,
             timestamp: Utc::now(),
         }
+    }
+
+    fn namespace_skipped(page_title: &str, namespace: Namespace) -> PageResult {
+        let reason = format!("Namespace {namespace:?} not in allowed list");
+        Self::skipped(page_title, reason, vec![])
+    }
+
+    /// Returns why this version of the page must not be edited, if so.
+    fn skip_reason(&self, page: &PageContent, plan: &EditPlan) -> Option<String> {
+        use awb_engine::bot_policy::{BotPolicyResult, check_bot_allowed};
+
+        // The wiki knows its own namespaces; parse_title only knows English prefixes.
+        let namespace = page.title.namespace;
+        if !self.config.is_namespace_allowed(namespace) {
+            return Some(format!("Namespace {namespace:?} not in allowed list"));
+        }
+        if let BotPolicyResult::Denied { reason } =
+            check_bot_allowed(&page.wikitext, &self.config.bot_name)
+        {
+            return Some(format!("Bot policy denied: {reason}"));
+        }
+        if self.config.skip_no_change && plan.new_wikitext == page.wikitext {
+            return Some("No changes needed".to_string());
+        }
+        // WP:COSMETIC: no cosmetic-only edits in unattended mode
+        if self.config.skip_cosmetic_only && plan.is_cosmetic_only {
+            return Some("Cosmetic-only edit skipped (WP:COSMETIC)".to_string());
+        }
+        if self.config.skip_large_changes
+            && let Some(Warning::LargeChange { added, removed, .. }) = plan
+                .warnings
+                .iter()
+                .find(|w| matches!(w, Warning::LargeChange { .. }))
+        {
+            return Some(format!(
+                "Large change skipped ({added} bytes added, {removed} removed)"
+            ));
+        }
+        if self.config.skip_on_warning && !plan.warnings.is_empty() {
+            return Some("Skipped due to warnings".to_string());
+        }
+        None
     }
 
     /// Process a single page with instrumentation
@@ -286,94 +362,33 @@ impl<C: MediaWikiClient> BotRunner<C> {
             display: page_title.to_string(),
         };
 
-        // Fetch page content
-        let page = self
-            .client
-            .get_page(&title)
-            .await
-            .map_err(|e| self.api_error(e))?;
+        // One more attempt after an edit conflict, from the new version of the page.
+        for attempt in 1..=2 {
+            let page = self
+                .client
+                .get_page(&title)
+                .await
+                .map_err(|e| self.api_error(e))?;
+            let plan = self.engine.apply(&page);
 
-        // The wiki knows its own namespaces; parse_title only knows English prefixes.
-        if !self.config.is_namespace_allowed(page.title.namespace) {
-            return Ok(Self::namespace_skipped(page_title, page.title.namespace));
-        }
+            if let Some(reason) = self.skip_reason(&page, &plan) {
+                tracing::info!("Skipping page {} ({})", page_title, reason);
+                let warnings = if plan.new_wikitext == page.wikitext {
+                    vec![]
+                } else {
+                    plan.warnings.iter().map(|w| format!("{w:?}")).collect()
+                };
+                return Ok(Self::skipped(page_title, reason, warnings));
+            }
 
-        // Check {{bots}}/{{nobots}} policy before transforming
-        let policy_result =
-            awb_engine::bot_policy::check_bot_allowed(&page.wikitext, &self.config.bot_name);
-        if !policy_result.is_allowed() {
-            let reason = match &policy_result {
-                awb_engine::bot_policy::BotPolicyResult::Denied { reason } => reason.clone(),
-                _ => "unknown".to_string(),
-            };
-            tracing::info!("Skipping page {} (bot policy: {})", page_title, reason);
-            return Ok(PageResult {
-                title: page_title.to_string(),
-                action: PageAction::Skipped,
-                diff_summary: Some(format!("Bot policy denied: {}", reason)),
-                warnings: vec![],
-                error: None,
-                timestamp: Utc::now(),
-            });
-        }
+            for warning in &plan.warnings {
+                self.emit_telemetry(TelemetryEvent::Warning {
+                    message: format!("Page {}: {:?}", page_title, warning),
+                    timestamp: Utc::now(),
+                });
+            }
+            let warnings: Vec<String> = plan.warnings.iter().map(|w| format!("{w:?}")).collect();
 
-        // Apply transformations
-        let plan = self.engine.apply(&page);
-
-        // Check for no changes
-        if plan.new_wikitext == page.wikitext && self.config.skip_no_change {
-            tracing::debug!("Skipping page {} (no changes)", page_title);
-            return Ok(PageResult {
-                title: page_title.to_string(),
-                action: PageAction::Skipped,
-                diff_summary: Some("No changes needed".to_string()),
-                warnings: vec![],
-                error: None,
-                timestamp: Utc::now(),
-            });
-        }
-
-        // WP:COSMETIC: skip edits that are cosmetic-only in unattended mode
-        if plan.is_cosmetic_only && self.config.skip_cosmetic_only {
-            tracing::debug!(
-                "Skipping page {} (cosmetic-only edit, WP:COSMETIC)",
-                page_title
-            );
-            return Ok(PageResult {
-                title: page_title.to_string(),
-                action: PageAction::Skipped,
-                diff_summary: Some("Cosmetic-only edit skipped (WP:COSMETIC)".to_string()),
-                warnings: vec![],
-                error: None,
-                timestamp: Utc::now(),
-            });
-        }
-
-        // Check for warnings
-        let warnings: Vec<String> = plan.warnings.iter().map(|w| format!("{:?}", w)).collect();
-
-        if !warnings.is_empty() && self.config.skip_on_warning {
-            tracing::debug!("Skipping page {} (warnings present)", page_title);
-            return Ok(PageResult {
-                title: page_title.to_string(),
-                action: PageAction::Skipped,
-                diff_summary: Some("Skipped due to warnings".to_string()),
-                warnings: warnings.clone(),
-                error: None,
-                timestamp: Utc::now(),
-            });
-        }
-
-        // Emit warnings as telemetry
-        for warning in &plan.warnings {
-            self.emit_telemetry(TelemetryEvent::Warning {
-                message: format!("Page {}: {:?}", page_title, warning),
-                timestamp: Utc::now(),
-            });
-        }
-
-        // Save edit (unless dry-run)
-        if !self.config.dry_run {
             let edit_span = tracing::info_span!(
                 "edit_operation",
                 action = tracing::field::Empty,
@@ -381,154 +396,74 @@ impl<C: MediaWikiClient> BotRunner<C> {
             );
             let _edit_guard = edit_span.enter();
 
-            // Retry loop for edit conflicts (max 2 attempts)
-            let max_retries = 1; // 1 retry = 2 total attempts
-            let mut attempt = 0;
-
-            loop {
-                // Fetch latest page content if this is a retry
-                let current_page = if attempt > 0 {
-                    tracing::debug!("Retrying edit for {} (attempt {})", page_title, attempt + 1);
-                    self.client
-                        .get_page(&title)
-                        .await
-                        .map_err(|e| self.api_error(e))?
-                } else {
-                    page.clone()
-                };
-
-                // Re-apply transformations if this is a retry (page may have changed)
-                let current_plan = if attempt > 0 {
-                    self.engine.apply(&current_page)
-                } else {
-                    plan.clone()
-                };
-
-                let edit_request = EditRequest {
-                    title: title.clone(),
-                    text: current_plan.new_wikitext.clone(),
-                    summary: current_plan.summary.clone(),
-                    minor: true,
-                    bot: true,
-                    base_timestamp: current_page.timestamp.to_rfc3339(),
-                    start_timestamp: Utc::now().to_rfc3339(),
-                    section: None,
-                };
-
-                let response = self.client.edit_page(&edit_request).await;
-
-                match response {
-                    Ok(resp) => {
-                        if resp.result != "Success" {
-                            tracing::Span::current().record("action", "failed");
-                            return Err(BotError::ApiError(format!(
-                                "Edit failed for {}: {}",
-                                page_title, resp.result
-                            )));
-                        }
-
-                        // Success - break out of retry loop
-                        tracing::Span::current().record("action", "edit");
-                        if attempt > 0 {
-                            tracing::info!("Edit conflict resolved after retry for {}", page_title);
-                        }
-
-                        // Warn if MediaWiki returned "Success" without creating a new revision
-                        if resp.new_revid.is_none() {
-                            tracing::warn!(
-                                "Page {} returned Success but no new_revid - edit may not have been saved",
-                                page_title
-                            );
-                        }
-
-                        let duration = page_start.elapsed().as_millis() as u64;
-                        self.emit_telemetry(TelemetryEvent::PageProcessed {
-                            title: page_title.to_string(),
-                            outcome: "edited".to_string(),
-                            duration_ms: duration,
-                            timestamp: Utc::now(),
-                        });
-
-                        tracing::info!("Saved page {} (rev: {:?})", page_title, resp.new_revid);
-
-                        // Sleep after successful edit to respect rate limits
-                        tokio::time::sleep(self.config.edit_delay).await;
-
-                        return Ok(PageResult {
-                            title: page_title.to_string(),
-                            action: PageAction::Edited,
-                            diff_summary: Some(format!(
-                                "{} rules applied",
-                                current_plan.rules_applied.len()
-                            )),
-                            warnings,
-                            error: None,
-                            timestamp: Utc::now(),
-                        });
-                    }
-                    Err(MwApiError::EditConflict {
-                        base_rev,
-                        current_rev,
-                    }) => {
-                        if attempt >= max_retries {
-                            // Max retries exceeded - skip this page
-                            tracing::Span::current().record("action", "skip");
-                            tracing::warn!(
-                                "Edit conflict persisted after {} attempts for {}: base={:?}, current={:?}",
-                                attempt + 1,
-                                page_title,
-                                base_rev,
-                                current_rev
-                            );
-                            return Ok(PageResult {
-                                title: page_title.to_string(),
-                                action: PageAction::Skipped,
-                                diff_summary: Some(
-                                    "Edit conflict persisted after retry".to_string(),
-                                ),
-                                warnings,
-                                error: None,
-                                timestamp: Utc::now(),
-                            });
-                        }
-
-                        // Retry
-                        tracing::debug!(
-                            "Edit conflict for {}: base={:?}, current={:?}",
-                            page_title,
-                            base_rev,
-                            current_rev
-                        );
-                        attempt += 1;
-                        continue;
-                    }
-                    Err(e) => {
-                        // Other errors - fail immediately
-                        return Err(self.api_error(e));
-                    }
-                }
+            if self.config.dry_run {
+                edit_span.record("action", "skip");
+                tracing::info!("Dry-run: would edit page {}", page_title);
+                let reason = format!("Dry-run: {} rules would apply", plan.rules_applied.len());
+                return Ok(Self::skipped(page_title, reason, warnings));
             }
-        } else {
-            let dry_run_span = tracing::info_span!(
-                "edit_operation",
-                action = "skip",
-                rules_applied = plan.rules_applied.len()
-            );
-            let _dry_run_guard = dry_run_span.enter();
 
-            tracing::info!("Dry-run: would edit page {}", page_title);
-            Ok(PageResult {
-                title: page_title.to_string(),
-                action: PageAction::Skipped,
-                diff_summary: Some(format!(
-                    "Dry-run: {} rules would apply",
-                    plan.rules_applied.len()
-                )),
-                warnings,
-                error: None,
-                timestamp: Utc::now(),
-            })
+            let edit_request = EditRequest {
+                title: title.clone(),
+                text: plan.new_wikitext,
+                summary: plan.summary,
+                minor: true,
+                bot: true,
+                base_revision: page.revision,
+                base_timestamp: edit_timestamp(page.timestamp),
+                start_timestamp: edit_timestamp(Utc::now()),
+                section: None,
+            };
+
+            match self.client.edit_page(&edit_request).await {
+                Ok(resp) => {
+                    if resp.result != "Success" {
+                        edit_span.record("action", "failed");
+                        return Err(BotError::ApiError(format!(
+                            "Edit failed for {}: {}",
+                            page_title, resp.result
+                        )));
+                    }
+                    edit_span.record("action", "edit");
+
+                    // Warn if MediaWiki returned "Success" without creating a new revision
+                    if resp.new_revid.is_none() {
+                        tracing::warn!(
+                            "Page {} returned Success but no new_revid - edit may not have been saved",
+                            page_title
+                        );
+                    }
+
+                    self.emit_telemetry(TelemetryEvent::PageProcessed {
+                        title: page_title.to_string(),
+                        outcome: "edited".to_string(),
+                        duration_ms: page_start.elapsed().as_millis() as u64,
+                        timestamp: Utc::now(),
+                    });
+                    tracing::info!("Saved page {} (rev: {:?})", page_title, resp.new_revid);
+
+                    // Sleep after successful edit to respect rate limits
+                    tokio::time::sleep(self.config.edit_delay).await;
+
+                    return Ok(PageResult {
+                        title: page_title.to_string(),
+                        action: PageAction::Edited,
+                        diff_summary: Some(format!("{} rules applied", plan.rules_applied.len())),
+                        warnings,
+                        error: None,
+                        timestamp: Utc::now(),
+                    });
+                }
+                Err(e @ MwApiError::EditConflict { .. }) => {
+                    edit_span.record("action", "conflict");
+                    tracing::warn!("Attempt {} for {}: {}", attempt, page_title, e);
+                }
+                Err(e) => return Err(self.api_error(e)),
+            }
         }
+
+        let reason = "Edit conflict persisted after retry".to_string();
+        Ok(Self::skipped(page_title, reason, vec![]))
     }
 
     /// Persist checkpoint to disk using spawn_blocking to avoid blocking the async runtime.
@@ -595,21 +530,22 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use awb_domain::rules::RuleSet;
-    use awb_domain::types::{
-        Namespace, PageContent, PageId, PageProperties, ProtectionInfo, RevisionId,
-    };
+    use awb_domain::types::{PageId, PageProperties, ProtectionInfo, RevisionId};
     use awb_engine::general_fixes::FixRegistry;
     use awb_mw_api::client::EditResponse;
     use awb_mw_api::error::MwApiError;
     use awb_mw_api::oauth::{OAuth1Config, OAuthSession};
     use std::collections::HashSet;
-    use std::time::Duration;
 
     // Mock MediaWiki client for testing
     struct MockClient {
         pages: std::collections::HashMap<String, PageContent>,
         /// Fail every fetch with a server delay too long to wait out.
         asks_for_long_delay: bool,
+        has_messages: bool,
+        edit_error: Option<&'static str>,
+        /// The first edit conflicts, and the page has this text afterwards.
+        conflict_text: Option<&'static str>,
         requested: std::sync::Mutex<Vec<String>>,
     }
 
@@ -618,6 +554,9 @@ mod tests {
             Self {
                 pages: std::collections::HashMap::new(),
                 asks_for_long_delay: false,
+                has_messages: false,
+                edit_error: None,
+                conflict_text: None,
                 requested: std::sync::Mutex::default(),
             }
         }
@@ -656,6 +595,11 @@ mod tests {
             Ok(())
         }
 
+        async fn has_new_messages(&self) -> Result<bool, MwApiError> {
+            self.requested.lock().unwrap().push("messages".to_string());
+            Ok(self.has_messages)
+        }
+
         async fn fetch_csrf_token(&self) -> Result<String, MwApiError> {
             Ok("mocktoken".to_string())
         }
@@ -671,9 +615,21 @@ mod tests {
                     limit: 300,
                 });
             }
+            let conflicted = self
+                .requested
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("edit"));
             self.pages
                 .get(&title.display)
                 .cloned()
+                .map(|mut page| {
+                    if let Some(text) = self.conflict_text.filter(|_| conflicted) {
+                        page.wikitext = text.to_string();
+                    }
+                    page
+                })
                 .ok_or_else(|| MwApiError::ApiError {
                     code: "notfound".to_string(),
                     info: "Page not found".to_string(),
@@ -685,6 +641,20 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("edit {}", edit.title.display));
+            assert_eq!(edit.base_revision, RevisionId(100));
+            assert_eq!(edit.start_timestamp.len(), "2026-01-01T00:00:00Z".len());
+            if let Some(code) = self.edit_error {
+                return Err(MwApiError::ApiError {
+                    code: code.to_string(),
+                    info: String::new(),
+                });
+            }
+            if self.conflict_text.is_some() {
+                return Err(MwApiError::EditConflict {
+                    base_rev: RevisionId(100),
+                    current_rev: RevisionId(101),
+                });
+            }
             Ok(EditResponse {
                 result: "Success".to_string(),
                 new_revid: Some(101),
@@ -741,7 +711,7 @@ mod tests {
 
         assert_eq!(
             *client.requested.lock().unwrap(),
-            ["get apple", "edit apple"]
+            ["messages", "get apple", "edit apple"]
         );
     }
 
@@ -764,7 +734,114 @@ mod tests {
         let report = runner.run().await.expect("bot run succeeds");
 
         assert_eq!(report.pages_skipped, 1);
-        assert_eq!(*client.requested.lock().unwrap(), ["get Draft:Bar"]);
+        assert_eq!(
+            *client.requested.lock().unwrap(),
+            ["messages", "get Draft:Bar"]
+        );
+    }
+
+    /// Runs the bot with a rule that replaces "old" and returns what it asked the wiki.
+    async fn run_replacing_old(
+        client: MockClient,
+        config: BotConfig,
+        replacement: &str,
+        pages: &[&str],
+    ) -> (Result<BotReport, BotError>, Vec<String>) {
+        let mut rules = RuleSet::new();
+        rules.add(awb_domain::rules::Rule::new_plain("old", replacement, true));
+        let engine =
+            TransformEngine::new(&rules, FixRegistry::new(), HashSet::new()).expect("engine");
+        let pages = pages.iter().map(|p| p.to_string()).collect();
+        let client = Arc::new(client);
+        let config = config.with_edit_delay(Duration::ZERO);
+        let mut runner = BotRunner::new(config, MockClient::new(), engine, pages);
+        runner.client = client.clone();
+        let result = runner.run().await;
+        let requested = client.requested.lock().unwrap().clone();
+        (result, requested)
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_stops_on_new_messages() {
+        for (has_messages, dry_run, stop, expected) in [
+            (true, false, true, vec!["messages"]),
+            (
+                true,
+                false,
+                false,
+                vec!["get A", "edit A", "get B", "edit B"],
+            ),
+            (true, true, true, vec!["get A", "get B"]),
+            // Asked once, as both pages are done within a minute.
+            (
+                false,
+                false,
+                true,
+                vec!["messages", "get A", "edit A", "get B", "edit B"],
+            ),
+        ] {
+            let mut client = MockClient::new();
+            client.has_messages = has_messages;
+            client.add_page("A", "old");
+            client.add_page("B", "old");
+            let config = BotConfig::default()
+                .with_dry_run(dry_run)
+                .with_stop_on_new_messages(stop);
+
+            let (report, requested) = run_replacing_old(client, config, "new", &["A", "B"]).await;
+
+            assert_eq!(requested, expected);
+            let reason = report.unwrap().stop_reason.unwrap();
+            assert_eq!(reason.contains("talk page"), expected == ["messages"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_checks_the_page_again_after_a_conflict() {
+        for text in ["{{nobots}} old", "nothing to do"] {
+            let mut client = MockClient::new();
+            client.conflict_text = Some(text);
+            client.add_page("A", "old");
+
+            let (report, requested) =
+                run_replacing_old(client, BotConfig::default(), "new", &["A"]).await;
+
+            assert_eq!(requested, ["messages", "get A", "edit A", "get A"]);
+            assert_eq!(report.unwrap().pages_skipped, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_skips_large_changes() {
+        for (skip, edited) in [(true, 0), (false, 1)] {
+            let mut client = MockClient::new();
+            client.add_page("A", "old");
+            let config = BotConfig::default().with_skip_large_changes(skip);
+
+            let (report, _) = run_replacing_old(client, config, &"x".repeat(600), &["A"]).await;
+
+            assert_eq!(report.unwrap().pages_edited, edited);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_stops_when_the_account_cannot_edit() {
+        for (code, stops) in [
+            ("assertuserfailed", true),
+            ("blocked", true),
+            ("protectedpage", false),
+        ] {
+            let mut client = MockClient::new();
+            client.edit_error = Some(code);
+            client.add_page("A", "old");
+            client.add_page("B", "old");
+
+            let (result, requested) =
+                run_replacing_old(client, BotConfig::default(), "new", &["A", "B"]).await;
+
+            assert_eq!(result.is_err(), stops, "{code}");
+            assert_eq!(requested.contains(&"get B".to_string()), !stops, "{code}");
+        }
     }
 
     #[tokio::test]
@@ -1014,6 +1091,10 @@ mod tests {
                 Ok(())
             }
 
+            async fn has_new_messages(&self) -> Result<bool, MwApiError> {
+                Ok(false)
+            }
+
             async fn fetch_csrf_token(&self) -> Result<String, MwApiError> {
                 Ok("token".to_string())
             }
@@ -1115,6 +1196,10 @@ mod tests {
 
             async fn login_oauth2(&self, _session: OAuthSession) -> Result<(), MwApiError> {
                 Ok(())
+            }
+
+            async fn has_new_messages(&self) -> Result<bool, MwApiError> {
+                Ok(false)
             }
 
             async fn fetch_csrf_token(&self) -> Result<String, MwApiError> {
@@ -1253,6 +1338,10 @@ mod tests {
                 Ok(())
             }
 
+            async fn has_new_messages(&self) -> Result<bool, MwApiError> {
+                Ok(false)
+            }
+
             async fn fetch_csrf_token(&self) -> Result<String, MwApiError> {
                 Ok("token".to_string())
             }
@@ -1388,6 +1477,10 @@ mod tests {
                 Ok(())
             }
 
+            async fn has_new_messages(&self) -> Result<bool, MwApiError> {
+                Ok(false)
+            }
+
             async fn fetch_csrf_token(&self) -> Result<String, MwApiError> {
                 Ok("token".to_string())
             }
@@ -1506,6 +1599,10 @@ mod tests {
 
             async fn login_oauth2(&self, _session: OAuthSession) -> Result<(), MwApiError> {
                 Ok(())
+            }
+
+            async fn has_new_messages(&self) -> Result<bool, MwApiError> {
+                Ok(false)
             }
 
             async fn fetch_csrf_token(&self) -> Result<String, MwApiError> {

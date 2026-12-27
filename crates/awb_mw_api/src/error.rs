@@ -60,6 +60,12 @@ impl MwApiError {
         )
     }
 
+    /// No edit of this account can succeed for now, so the caller must stop.
+    pub fn is_account_failure(&self) -> bool {
+        matches!(self, Self::ApiError { code, .. }
+            if code == "assertuserfailed" || code == "readonly" || code.contains("blocked"))
+    }
+
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -90,5 +96,23 @@ mod tests {
         );
         assert!(!MwApiError::ServiceUnavailable.is_server_delay());
         assert!(!MwApiError::BadToken.is_server_delay());
+    }
+
+    #[test]
+    fn test_account_failures() {
+        for (code, expected) in [
+            ("assertuserfailed", true),
+            ("blocked", true),
+            ("autoblocked", true),
+            ("readonly", true),
+            ("protectedpage", false),
+            ("missingtitle", false),
+        ] {
+            let error = MwApiError::ApiError {
+                code: code.to_string(),
+                info: String::new(),
+            };
+            assert_eq!(error.is_account_failure(), expected, "{code}");
+        }
     }
 }
