@@ -315,22 +315,9 @@ impl FixModule for HeadingSpacing {
                 && line.trim_start().starts_with("==")
                 && line.trim_start().chars().take_while(|&c| c == '=').count() >= 2;
 
-            if is_heading && i > 0 {
-                // Check if there's any actual content before this heading
-                let has_preceding_content = lines[..i].iter().any(|l| !l.trim().is_empty());
-
-                if !has_preceding_content {
-                    // Heading is at BOS (only whitespace before it) - don't add blank line
-                    // This prevents cosmetic-only edits at beginning of string
-                } else {
-                    let prev_line = lines[i - 1];
-                    if !prev_line.trim().is_empty() {
-                        // Previous line has content, add blank line before heading
-                        result_lines.push("");
-                        changed = true;
-                    }
-                    // If prev_line is empty, blank line already exists - no action needed
-                }
+            if is_heading && i > 0 && !lines[i - 1].trim().is_empty() {
+                result_lines.push("");
+                changed = true;
             }
 
             result_lines.push(line);

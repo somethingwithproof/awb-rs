@@ -198,6 +198,11 @@ impl<'a> Scanner<'a> {
                 i = end;
                 continue;
             }
+            // The last two brackets open the link in "[[[File:a.jpg]]]".
+            if bytes[i..].starts_with(b"[[[") {
+                i += 1;
+                continue;
+            }
             let opened = match bytes.get(i..i + 2) {
                 Some(b"{{") => {
                     braces.push(i);
@@ -748,6 +753,15 @@ mod tests {
         }
         for text in ["<ref>teh</ref>", "[[Wikipedia:x]]", "[[x.jpg]]"] {
             assert_eq!(mask(text).masked, text);
+        }
+    }
+
+    #[test]
+    fn test_file_link_after_a_bracket() {
+        for text in ["[[[File:teh.jpg]]]", "[[[[File:teh.jpg]]]]"] {
+            let masked = mask(text);
+            assert_eq!(masked.regions, ["[[File:teh.jpg]]"]);
+            assert_eq!(masked.unmask(), text);
         }
     }
 
