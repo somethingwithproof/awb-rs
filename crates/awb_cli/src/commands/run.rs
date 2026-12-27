@@ -14,6 +14,7 @@ use chrono::Utc;
 use console::style;
 use dialoguer::Select;
 use indicatif::{ProgressBar, ProgressStyle};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -107,6 +108,7 @@ async fn run_workflow<C: MediaWikiClient>(
     let mut messages_checked: Option<Instant> = None;
     let mut unconfirmed_count = 0;
     let mut refusals_in_a_row = 0;
+    let mut seen = HashSet::new();
 
     for title in titles {
         if unattended && saved_count + unconfirmed_count >= args.max_edits {
@@ -167,6 +169,10 @@ async fn run_workflow<C: MediaWikiClient>(
             _ if page.title.namespace != Namespace::MAIN => Some("not an article".to_string()),
             BotPolicyResult::Denied { reason } => Some(reason),
             _ if page.wikitext.is_empty() => Some("the page has no text".to_string()),
+            // A rule could change its target.
+            _ if page.is_redirect => Some("the page is a redirect".to_string()),
+            // The list can name one page in several ways.
+            _ if !seen.insert(page.title.display.clone()) => Some("listed twice".to_string()),
             BotPolicyResult::Allowed => None,
         };
         if let Some(reason) = excluded {
@@ -215,7 +221,7 @@ async fn run_workflow<C: MediaWikiClient>(
             ),
         );
         print_above(&pb, style("─".repeat(60)).dim().to_string());
-        for line in unified_diff.lines() {
+        for line in unified_diff.lines().map(visible) {
             if line.starts_with('+') {
                 print_above(&pb, style(line).green().to_string());
             } else if line.starts_with('-') {
@@ -390,10 +396,29 @@ async fn is_current<C: MediaWikiClient>(
     }
 }
 
+/// Shows characters that could hide a part of a change in a terminal as `\u{..}`.
+fn visible(line: &str) -> String {
+    let mut shown = String::with_capacity(line.len());
+    for c in line.chars() {
+        match c {
+            '\t' => shown.push(c),
+            '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => shown.extend(c.escape_unicode()),
+            c if c.is_control() => shown.extend(c.escape_unicode()),
+            c => shown.push(c),
+        }
+    }
+    shown
+}
+
 /// Prints a line above the progress bar. `ProgressBar::println` prints nothing if the
-/// output is a file or a pipe.
+/// output is a file or a pipe. Like `println!`, it panics if nobody reads the output, so
+/// that no more edits are made.
 fn print_above(pb: &ProgressBar, line: impl std::fmt::Display) {
-    pb.suspend(|| super::emit_stdout_line(&line.to_string()));
+    pb.suspend(|| println!("{line}"));
 }
 
 fn print_skipped(pb: &ProgressBar, title: &Title, reason: &str, cat: &Catalog) {
@@ -503,6 +528,28 @@ mod tests {
         .expect("stops without an error");
 
         assert_eq!(client.edits.into_inner(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_batch_skips_redirects_and_repeated_pages() {
+        let mut client = MockMwClient::new();
+        client.add_page("Redirect", "#REDIRECT [[a  b]]");
+        client.pages.get_mut("Redirect").unwrap().is_redirect = true;
+        client.add_page("Page", "a  b");
+        client.add_page("page", "a  b");
+        client.pages.get_mut("page").unwrap().title.display = "Page".to_string();
+        let pages = ["Redirect", "Page", "page", "Page"];
+        let saved = batch_edits(client, test_args(true, false), &pages).await;
+        assert_eq!(saved, 1);
+    }
+
+    #[test]
+    fn test_visible() {
+        assert_eq!(visible("-\tGröße 東京 😀"), "-\tGröße 東京 😀");
+        assert_eq!(
+            visible("a\u{9b}\u{1b}[2K\u{202e}b"),
+            "a\\u{9b}\\u{1b}[2K\\u{202e}b"
+        );
     }
 
     #[tokio::test]

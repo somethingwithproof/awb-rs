@@ -13,9 +13,10 @@ use awb_mw_api::error::MwApiError;
 use awb_security::redact_secrets;
 use awb_telemetry::TelemetryEvent;
 use chrono::Utc;
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::signal;
@@ -79,6 +80,8 @@ pub struct BotRunner<C: MediaWikiClient> {
     checkpoint: Checkpoint,
     report: BotReport,
     start_instant: Instant,
+    /// Titles from the wiki, as the list can name one page in several ways.
+    seen: Mutex<HashSet<String>>,
     /// Pages whose edits were refused since the last saved edit.
     refused: Vec<String>,
     unconfirmed_edits: usize,
@@ -97,6 +100,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
             checkpoint: Checkpoint::new(),
             report: BotReport::new(start_time),
             start_instant: Instant::now(),
+            seen: Mutex::default(),
             refused: Vec::new(),
             unconfirmed_edits: 0,
             secrets: Vec::new(),
@@ -142,6 +146,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
             checkpoint,
             report: BotReport::new(start_time),
             start_instant: Instant::now(),
+            seen: Mutex::default(),
             refused: Vec::new(),
             unconfirmed_edits: 0,
             secrets: Vec::new(),
@@ -338,6 +343,10 @@ impl<C: MediaWikiClient> BotRunner<C> {
         if page.wikitext.is_empty() {
             return Some("The page has no text".to_string());
         }
+        // A rule could change its target.
+        if page.is_redirect {
+            return Some("The page is a redirect".to_string());
+        }
         if has_protected_text_warning(plan) {
             return Some("A rule would change a template or other protected text".to_string());
         }
@@ -362,6 +371,11 @@ impl<C: MediaWikiClient> BotRunner<C> {
             return Some("Skipped due to warnings".to_string());
         }
         None
+    }
+
+    fn is_first_visit(&self, page: &PageContent) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.insert(page.title.display.clone())
     }
 
     /// Process a single page with instrumentation
@@ -411,6 +425,13 @@ impl<C: MediaWikiClient> BotRunner<C> {
                 .get_page(&title)
                 .await
                 .map_err(|e| self.api_error(e))?;
+            if attempt == 1 && !self.is_first_visit(&page) {
+                return Ok(Self::skipped(
+                    page_title,
+                    "Listed twice".to_string(),
+                    vec![],
+                ));
+            }
             let plan = self.engine.apply(&page);
 
             if let Some(reason) = self.skip_reason(&page, &plan) {
@@ -592,7 +613,6 @@ mod tests {
     use awb_mw_api::client::EditResponse;
     use awb_mw_api::error::MwApiError;
     use awb_mw_api::oauth::{OAuth1Config, OAuthSession};
-    use std::collections::HashSet;
 
     // Mock MediaWiki client for testing
     struct MockClient {
@@ -900,6 +920,26 @@ mod tests {
 
         assert_eq!(report.unwrap().pages_skipped, 1);
         assert_eq!(requested, ["messages", "get A"]);
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_skips_redirects_and_repeated_pages() {
+        let mut client = MockClient::new();
+        client.add_page("Redirect", "#REDIRECT [[old text]]");
+        client.pages.get_mut("Redirect").unwrap().is_redirect = true;
+        client.add_page("Page", "old text");
+        client.add_page("page", "old text");
+        client.pages.get_mut("page").unwrap().title.display = "Page".to_string();
+        let mut rules = RuleSet::new();
+        rules.add(awb_domain::rules::Rule::new_plain("old", "new", true));
+        let engine = TransformEngine::new(&rules, FixRegistry::new(), HashSet::new()).unwrap();
+        let config = BotConfig::default().with_edit_delay(Duration::ZERO);
+        let pages = ["Redirect", "Page", "page"].map(String::from).to_vec();
+
+        let mut runner = BotRunner::new(config, client, engine, pages);
+        let report = runner.run().await.unwrap();
+
+        assert_eq!((report.pages_edited, report.pages_skipped), (1, 2));
     }
 
     #[tokio::test]

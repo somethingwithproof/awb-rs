@@ -226,12 +226,14 @@ The fixes run after the rules, and only if you name them. They are cosmetic:
 | `whitespace_cleanup` | The same, and removes extra blank lines |
 | `heading_spacing` | Adds a blank line before headings |
 
-Both commands edit articles only. They skip pages with `{{nobots}}`, and pages
-with a `{{bots}}` template that excludes the signed-in account, `AWB` or
-`AWB-RS`. They skip pages that are not wikitext, and never create pages. If the
-same text changes on the wiki in the meantime, the wiki refuses the edit; changes
-to other parts of the page are merged. `bot` and `run --batch` save without asking,
-so they have more limits:
+Both commands edit articles only. They skip redirects, pages that are not wikitext,
+pages with `{{nobots}}`, and pages with a `{{bots}}` template that excludes the
+signed-in account, `AWB` or `AWB-RS`. They never create pages. If the same text
+changes on the wiki in the meantime, the wiki refuses the edit; changes to other
+parts of the page are merged. If the answer to an edit is lost, it is sent again. An
+edit that somebody reverts within those few seconds can be saved a second time.
+
+`bot` and `run --batch` save without asking, so they have more limits:
 
 | Limit | Option |
 | --- | --- |
