@@ -228,9 +228,10 @@ The fixes run after the rules, and only if you name them. They are cosmetic:
 
 Both commands edit articles only. They skip pages with `{{nobots}}`, and pages
 with a `{{bots}}` template that excludes the signed-in account, `AWB` or
-`AWB-RS`. They skip pages that are not wikitext, and never create
-pages. If the same text changes on the wiki in the meantime, the wiki refuses the
-edit; changes to other parts of the page are merged. `bot` and `run --batch` save without asking, so they have more limits:
+`AWB-RS`. They skip pages that are not wikitext, and never create pages. If the
+same text changes on the wiki in the meantime, the wiki refuses the edit; changes
+to other parts of the page are merged. `bot` and `run --batch` save without asking,
+so they have more limits:
 
 | Limit | Option |
 | --- | --- |
