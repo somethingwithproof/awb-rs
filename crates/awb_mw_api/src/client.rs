@@ -65,6 +65,7 @@ fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<
 /// Turn rate limiting and database lag into errors. This has to happen inside
 /// the retried operation, or `RetryPolicy` never sees them.
 async fn read_api_response(resp: reqwest::Response) -> Result<serde_json::Value, MwApiError> {
+    let resp = crate::auth::refuse_redirect(resp)?;
     let retry_after = resp
         .headers()
         .get("retry-after")
@@ -121,6 +122,8 @@ impl ReqwestMwClient {
             .cookie_provider(jar)
             .user_agent("AWB-RS/0.1.0 (https://github.com/thomasvincent/awb-rs; awb-rs@users.noreply.github.com)")
             .timeout(std::time::Duration::from_secs(30))
+            // Logins and edits must only go to the configured wiki.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
         Ok(Self {

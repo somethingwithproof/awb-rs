@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use awb_domain::i18n::{Catalog, Locale, fmt1};
 use awb_mw_api::client::{MediaWikiClient, ReqwestMwClient};
-use awb_security::{CredentialPort, KeyringCredentialStore};
+use awb_security::KeyringCredentialStore;
 use console::style;
 use dialoguer::Password;
 use url::Url;
@@ -20,6 +20,7 @@ fn print_login_header(wiki: &Url, username: &str, profile: &str, cat: &Catalog) 
 pub async fn run(wiki: Url, username: String, profile: String, locale: Locale) -> Result<()> {
     let cat = locale.catalog();
     print_login_header(&wiki, &username, &profile, cat);
+    super::require_https(&wiki)?;
 
     // Prompt for password
     let password = Password::new()
@@ -41,8 +42,7 @@ pub async fn run(wiki: Url, username: String, profile: String, locale: Locale) -
 
     // Store credentials in OS keychain
     let cred_store = KeyringCredentialStore::new();
-    cred_store
-        .set_password(&profile, &password)
+    super::save_login(&cred_store, &profile, &wiki, &username, &password)
         .context(cat.err_store_keychain)?;
 
     super::emit_stdout_line("");

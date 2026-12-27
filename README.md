@@ -158,8 +158,11 @@ awb-rs o-auth authorize --wiki https://en.wikipedia.org/w/api.php \
 
 `run` and `bot` use bot passwords only. `--profile` names a TOML file, and
 `--auth-profile` (default `default`) picks the entry in it. Use the same name
-as `login --profile`, which is the key the password is saved under. `--wiki`
-must match the entry's `api_url`.
+as `login --profile`, which is the name the password is saved under. `--wiki`
+must match the entry's `api_url`, and the wiki and username must be the ones you
+logged in with. Use the wiki's final `https` address: redirects are not followed,
+and plain `http` works only for this computer. If you logged in with an earlier
+version, run `login` again.
 
 ```toml
 [preferences]
@@ -181,8 +184,9 @@ throttle_policy = { min_edit_interval = 12, maxlag = 5, max_retries = 3, backoff
 ```
 
 `run` and `bot` also need `--pages`, a text file with one page title per line.
-They stop before signing in if the file is missing or has no titles. `bot` skips
-pages outside the article namespace.
+They stop before signing in if the file is missing or has no titles. `bot` does
+not edit pages outside the article namespace. A `bot --checkpoint` file works
+only for the same wiki, and a dry run needs its own file.
 
 ```bash
 awb-rs run --wiki https://en.wikipedia.org/w/api.php --profile bot.toml \
@@ -215,7 +219,7 @@ The `awb-rs` command does not use it yet.
 ## Security Model
 
 - **Credential storage**: `login` and `o-auth setup` use the OS keyring
-- **API rate limiting**: Page reads and edits that get HTTP 429 or a maxlag error wait at least the Retry-After time and are retried up to `max_retries` times. If the server asks for more than 300 seconds, the command reports an error instead of waiting. `list` does not retry
+- **API rate limiting**: Page reads and edits that get HTTP 429 or a maxlag error wait at least the Retry-After time and are retried up to `max_retries` times. `run` and `bot` stop when the retries run out, or if the server asks for more than 300 seconds. `list` does not retry
 - **OAuth support**: Setup (1.0a) and authorization (2.0) commands; editing commands do not use OAuth yet
 
 ## License

@@ -724,3 +724,34 @@ async fn test_oauth2_token_request_does_not_follow_redirects() {
         .await
         .expect_err("a redirect is not a token");
 }
+
+#[tokio::test]
+async fn test_redirects_are_not_followed() {
+    for status in [301, 302, 307, 308] {
+        let wiki = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("type", "login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "query": { "tokens": { "logintoken": "token" } }
+            })))
+            .mount(&wiki)
+            .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(status).insert_header("Location", other.uri()))
+            .mount(&wiki)
+            .await;
+        let client = create_test_client(&wiki.uri());
+
+        let login = client.login_bot_password("TestBot", "testpass").await;
+        let page = client.get_page(&Title::new(Namespace::MAIN, "Page")).await;
+
+        for err in [login.unwrap_err(), page.unwrap_err()] {
+            assert!(
+                matches!(err, MwApiError::Http { status: s, .. } if s == status),
+                "{err}"
+            );
+        }
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+}

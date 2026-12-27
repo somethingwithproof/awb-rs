@@ -37,7 +37,13 @@ fn mode_label(dry_run: bool, cat: &Catalog) -> console::StyledObject<&'static st
     }
 }
 
-fn load_or_create_checkpoint(checkpoint_path: Option<&Path>, cat: &Catalog) -> Result<Checkpoint> {
+/// Loads the saved progress of `job`. Progress of another job is refused, as its
+/// pages would be skipped here without having been processed.
+fn load_or_create_checkpoint(
+    checkpoint_path: Option<&Path>,
+    job: &str,
+    cat: &Catalog,
+) -> Result<Checkpoint> {
     if let Some(path) = checkpoint_path
         && path.exists()
     {
@@ -49,9 +55,19 @@ fn load_or_create_checkpoint(checkpoint_path: Option<&Path>, cat: &Catalog) -> R
                 &path.display().to_string()
             )
         );
-        return Checkpoint::load(path).context(cat.err_load_checkpoint);
+        let checkpoint = Checkpoint::load(path).context(cat.err_load_checkpoint)?;
+        if checkpoint.job.as_deref() != Some(job) {
+            anyhow::bail!(
+                "{} holds the progress of another job ({}), not of {job}. Use a new file.",
+                path.display(),
+                checkpoint.job.as_deref().unwrap_or("not recorded")
+            );
+        }
+        return Ok(checkpoint);
     }
-    Ok(Checkpoint::new())
+    let mut checkpoint = Checkpoint::new();
+    checkpoint.job = Some(job.to_string());
+    Ok(checkpoint)
 }
 
 pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()> {
@@ -131,10 +147,12 @@ async fn execute_bot_run<C: MediaWikiClient>(
     }
 
     // Load or create checkpoint
-    let checkpoint = load_or_create_checkpoint(args.checkpoint_path.as_deref(), cat)?;
+    let mode = if args.dry_run { "dry run" } else { "edits" };
+    let job = format!("{} ({mode})", args.wiki);
+    let checkpoint = load_or_create_checkpoint(args.checkpoint_path.as_deref(), &job, cat)?;
 
     // Create and run bot
-    let mut bot_runner = if checkpoint.next_index() > 0 {
+    if checkpoint.next_index() > 0 {
         println!(
             "{}",
             fmt1(
@@ -143,10 +161,8 @@ async fn execute_bot_run<C: MediaWikiClient>(
                 &(checkpoint.next_index() + 1).to_string()
             )
         );
-        BotRunner::with_checkpoint(bot_config, client, engine, pages, checkpoint)
-    } else {
-        BotRunner::new(bot_config, client, engine, pages)
-    };
+    }
+    let mut bot_runner = BotRunner::with_checkpoint(bot_config, client, engine, pages, checkpoint);
 
     // Register secrets for redaction in error messages
     bot_runner.add_secret(password);
@@ -230,27 +246,31 @@ mod tests {
         let tmp = TestTempDir::new("bot-ckpt");
         let cat = Locale::De.catalog();
 
-        let fresh = load_or_create_checkpoint(None, cat).expect("none yields new checkpoint");
+        let fresh =
+            load_or_create_checkpoint(None, "job", cat).expect("none yields new checkpoint");
         assert_eq!(fresh.next_index(), 0);
 
         let missing = tmp.path().join("missing.json");
-        let fresh_missing = load_or_create_checkpoint(Some(&missing), cat)
+        let fresh_missing = load_or_create_checkpoint(Some(&missing), "job", cat)
             .expect("nonexistent path yields new checkpoint");
         assert_eq!(fresh_missing.next_index(), 0);
 
         let saved_path = tmp.path().join("saved.json");
         let mut ckpt = Checkpoint::new();
+        ckpt.job = Some("job".to_string());
         ckpt.record_page("Page A".to_string(), true, false, false);
         let serialized = serde_json::to_string_pretty(&ckpt).expect("serialize checkpoint");
         std::fs::write(&saved_path, serialized).expect("write checkpoint");
-        let loaded =
-            load_or_create_checkpoint(Some(&saved_path), cat).expect("load saved checkpoint");
+        let loaded = load_or_create_checkpoint(Some(&saved_path), "job", cat)
+            .expect("load saved checkpoint");
         assert_eq!(loaded.next_index(), 1);
         assert!(loaded.is_completed("Page A"));
+        let err = load_or_create_checkpoint(Some(&saved_path), "other", cat).unwrap_err();
+        assert!(err.to_string().contains("another job (job)"), "{err}");
 
         let corrupt_path = tmp.path().join("corrupt.json");
         std::fs::write(&corrupt_path, b"{not valid json").expect("write corrupt checkpoint");
-        let err = load_or_create_checkpoint(Some(&corrupt_path), cat).unwrap_err();
+        let err = load_or_create_checkpoint(Some(&corrupt_path), "job", cat).unwrap_err();
         assert!(err.to_string().contains(cat.err_load_checkpoint));
     }
 
@@ -382,5 +402,22 @@ mod tests {
         .await
         .expect("resumed bot run succeeds");
         assert!(report_path2.is_file());
+
+        // The dry run changed nothing, so its progress must not skip real edits.
+        let args = BotRunArgs {
+            dry_run: false,
+            ..args
+        };
+        let err = execute_bot_run(
+            MockMwClient::new(),
+            crate::commands::test_support::dummy_credential(),
+            &args,
+            vec!["Page 1".to_string()],
+            &report_path2,
+            Locale::En.catalog(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("another job"), "{err}");
     }
 }

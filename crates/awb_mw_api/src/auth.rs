@@ -41,8 +41,21 @@ struct Tokens {
     csrf_token: Option<String>,
 }
 
+/// Turns a redirect into an error. Clients that send credentials do not follow
+/// redirects, because the request could end up at another host.
+pub(crate) fn refuse_redirect(resp: reqwest::Response) -> Result<reqwest::Response, MwApiError> {
+    if resp.status().is_redirection() {
+        return Err(MwApiError::Http {
+            status: resp.status().as_u16(),
+            url: resp.url().to_string(),
+            body: "Redirects are not followed".into(),
+        });
+    }
+    Ok(resp)
+}
+
 pub async fn fetch_login_token(client: &Client, api_url: &url::Url) -> Result<String, MwApiError> {
-    let resp: serde_json::Value = client
+    let resp = client
         .get(api_url.as_str())
         .query(&[
             ("action", "query"),
@@ -51,9 +64,8 @@ pub async fn fetch_login_token(client: &Client, api_url: &url::Url) -> Result<St
             ("format", "json"),
         ])
         .send()
-        .await?
-        .json()
         .await?;
+    let resp: serde_json::Value = refuse_redirect(resp)?.json().await?;
 
     resp["query"]["tokens"]["logintoken"]
         .as_str()
@@ -71,7 +83,7 @@ pub async fn login_bot_password(
 ) -> Result<(), MwApiError> {
     let token = fetch_login_token(client, api_url).await?;
 
-    let resp: serde_json::Value = client
+    let resp = client
         .post(api_url.as_str())
         .form(&[
             ("action", "login"),
@@ -81,9 +93,8 @@ pub async fn login_bot_password(
             ("format", "json"),
         ])
         .send()
-        .await?
-        .json()
         .await?;
+    let resp: serde_json::Value = refuse_redirect(resp)?.json().await?;
 
     let result = resp["login"]["result"].as_str().unwrap_or("");
     if result == "Success" {
@@ -99,7 +110,7 @@ pub async fn login_bot_password(
 }
 
 pub async fn fetch_csrf_token(client: &Client, api_url: &url::Url) -> Result<String, MwApiError> {
-    let resp: serde_json::Value = client
+    let resp = client
         .get(api_url.as_str())
         .query(&[
             ("action", "query"),
@@ -108,9 +119,8 @@ pub async fn fetch_csrf_token(client: &Client, api_url: &url::Url) -> Result<Str
             ("format", "json"),
         ])
         .send()
-        .await?
-        .json()
         .await?;
+    let resp: serde_json::Value = refuse_redirect(resp)?.json().await?;
 
     resp["query"]["tokens"]["csrftoken"]
         .as_str()

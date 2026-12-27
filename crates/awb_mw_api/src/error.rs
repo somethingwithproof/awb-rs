@@ -51,6 +51,15 @@ pub enum MwApiError {
 }
 
 impl MwApiError {
+    /// The server asked for a pause that has not been waited out, so the caller
+    /// must not go on to its next request.
+    pub fn is_server_delay(&self) -> bool {
+        matches!(
+            self,
+            Self::MaxLag { .. } | Self::RateLimited { .. } | Self::RetryAfterTooLong { .. }
+        )
+    }
+
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -60,5 +69,26 @@ impl MwApiError {
                 | Self::BadToken
                 | Self::Network(_)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_waits_the_server_asked_for_are_server_delays() {
+        let rate_limited = MwApiError::RateLimited { retry_after: 2 };
+        assert!(MwApiError::MaxLag { retry_after: 2 }.is_server_delay());
+        assert!(rate_limited.is_server_delay());
+        assert!(
+            MwApiError::RetryAfterTooLong {
+                cause: Box::new(rate_limited),
+                limit: 300,
+            }
+            .is_server_delay()
+        );
+        assert!(!MwApiError::ServiceUnavailable.is_server_delay());
+        assert!(!MwApiError::BadToken.is_server_delay());
     }
 }

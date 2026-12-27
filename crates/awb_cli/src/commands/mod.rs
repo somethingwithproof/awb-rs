@@ -59,6 +59,75 @@ pub(crate) async fn authenticate_client<C: MediaWikiClient>(
     Ok(())
 }
 
+/// Refuses to send secrets in clear text, except to this computer.
+pub(crate) fn require_https(wiki: &Url) -> Result<()> {
+    let local = match wiki.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if wiki.scheme() != "https" && !local {
+        anyhow::bail!("{wiki} does not use https, so secrets would be readable in transit");
+    }
+    Ok(())
+}
+
+/// A bot password with the wiki and account it belongs to, kept in one keyring entry.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedLogin {
+    wiki: Url,
+    username: String,
+    password: String,
+}
+
+fn login_entry(auth_profile: &str) -> String {
+    format!("{auth_profile}_login")
+}
+
+pub(crate) fn save_login(
+    cred_store: &dyn CredentialPort,
+    auth_profile: &str,
+    wiki: &Url,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    let saved = serde_json::to_string(&SavedLogin {
+        wiki: wiki.clone(),
+        username: username.to_string(),
+        password: password.to_string(),
+    })?;
+    cred_store.set_password(&login_entry(auth_profile), &saved)?;
+    // Earlier versions saved the password here, without its wiki.
+    let _ = cred_store.delete_password(auth_profile);
+    Ok(())
+}
+
+/// Returns the saved password, but only for the wiki and account it was saved for.
+fn load_login(
+    cred_store: &dyn CredentialPort,
+    auth_profile: &str,
+    wiki: &Url,
+    username: &str,
+    cat: &Catalog,
+) -> Result<String> {
+    let saved = cred_store
+        .get_password(&login_entry(auth_profile))
+        .context(cat.err_no_stored_creds)?;
+    // The parse error is dropped, as it could repeat part of the entry.
+    let saved: SavedLogin =
+        serde_json::from_str(&saved).map_err(|_| anyhow::anyhow!(cat.err_no_stored_creds))?;
+    if saved.wiki != *wiki || saved.username != username {
+        anyhow::bail!(
+            "The password saved for {auth_profile} belongs to {} on {}, not {username} on {wiki}. \
+             Run login again.",
+            saved.username,
+            saved.wiki
+        );
+    }
+    Ok(saved.password)
+}
+
 pub(crate) async fn connect_authenticated_client(
     wiki: &Url,
     profile_path: &Path,
@@ -72,8 +141,6 @@ pub(crate) async fn connect_authenticated_client(
         .load_profile(auth_profile)
         .context(cat.err_load_profile)?;
 
-    // The password is saved per profile, not per wiki, so only send it to the
-    // wiki the profile names.
     if profile.api_url != *wiki {
         anyhow::bail!(
             "--wiki {wiki} does not match api_url {} in the profile",
@@ -81,10 +148,11 @@ pub(crate) async fn connect_authenticated_client(
         );
     }
 
+    require_https(wiki)?;
+
     // Get credentials
-    let password = cred_store
-        .get_password(auth_profile)
-        .context(cat.err_no_stored_creds)?;
+    let username = bot_password_username(&profile.auth_method, cat)?;
+    let password = load_login(cred_store, auth_profile, wiki, username, cat)?;
 
     // Create client and login
     let client = ReqwestMwClient::new(wiki.clone(), profile.throttle_policy.clone())
@@ -359,9 +427,14 @@ mod tests {
         let profile_path = tmp.path().join("config.toml");
         test_support::write_test_profile(&profile_path, "default", &wiki);
         let store = InMemoryCredentialStore::new();
-        store
-            .set_password("default", &test_support::dummy_credential())
-            .expect("save password");
+        save_login(
+            &store,
+            "default",
+            &wiki,
+            "TestBot@bot",
+            &test_support::dummy_credential(),
+        )
+        .expect("save login");
 
         let err = connect_authenticated_client(&wiki, &profile_path, "default", &store, cat)
             .await
@@ -378,9 +451,14 @@ mod tests {
         let profile_wiki = Url::parse("http://127.0.0.1:9/w/api.php").unwrap();
         test_support::write_test_profile(&profile_path, "default", &profile_wiki);
         let store = InMemoryCredentialStore::new();
-        store
-            .set_password("default", &test_support::dummy_credential())
-            .expect("save password");
+        save_login(
+            &store,
+            "default",
+            &profile_wiki,
+            "TestBot@bot",
+            &test_support::dummy_credential(),
+        )
+        .expect("save login");
 
         let other = Url::parse("http://127.0.0.2:9/w/api.php").unwrap();
         let err = connect_authenticated_client(&other, &profile_path, "default", &store, cat)
@@ -388,6 +466,58 @@ mod tests {
             .err()
             .expect("must refuse to send the password");
         assert!(err.to_string().contains("does not match"), "{err:#}");
+    }
+
+    #[test]
+    fn test_require_https_except_for_this_computer() {
+        for ok in [
+            "https://wiki.example/w/api.php",
+            "http://localhost:8080/api.php",
+            "http://127.0.0.1/api.php",
+            "http://[::1]/api.php",
+        ] {
+            require_https(&Url::parse(ok).unwrap()).expect(ok);
+        }
+        for bad in [
+            "http://wiki.example/w/api.php",
+            "http://localhost.example/api.php",
+            "http://192.168.1.2/api.php",
+        ] {
+            assert!(require_https(&Url::parse(bad).unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_saved_password_is_only_used_for_its_own_wiki() {
+        let tmp = test_support::TestTempDir::new("connect-other-file");
+        let cat = Locale::En.catalog();
+        let saved_for = Url::parse("http://127.0.0.1:9/w/api.php").unwrap();
+        let other = Url::parse("http://127.0.0.2:9/w/api.php").unwrap();
+        let store = InMemoryCredentialStore::new();
+        store.set_password("default", "old entry").unwrap();
+        // Not empty, so that the checks below can find it in a message.
+        let password = format!("marker-{}", std::process::id());
+        save_login(&store, "default", &saved_for, "TestBot@bot", &password).expect("save login");
+        assert!(store.get_password("default").is_err(), "old entry removed");
+
+        // Another profile file can use the same profile name for another wiki.
+        let profile_path = tmp.path().join("other.toml");
+        test_support::write_test_profile(&profile_path, "default", &other);
+        let err = connect_authenticated_client(&other, &profile_path, "default", &store, cat)
+            .await
+            .err()
+            .expect("must refuse to send the password");
+        assert!(err.to_string().contains("belongs to"), "{err:#}");
+        assert!(!format!("{err:#}").contains(&password));
+
+        let err = load_login(&store, "default", &saved_for, "Other@bot", cat).unwrap_err();
+        assert!(err.to_string().contains("belongs to"), "{err:#}");
+
+        // An entry that cannot be read is reported without its content.
+        store.set_password("default_login", &password).unwrap();
+        let err = load_login(&store, "default", &saved_for, "TestBot@bot", cat).unwrap_err();
+        assert!(err.to_string().contains(cat.err_no_stored_creds));
+        assert!(!format!("{err:#}").contains(&password));
     }
 
     #[tokio::test]
