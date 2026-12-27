@@ -15,6 +15,8 @@ class SessionViewModel: ObservableObject {
     @Published var rules: [RuleItem] = []
     @Published var processedPages: Set<String> = []
     @Published var savedCount = 0
+    /// Signing out has to wait for these, so that their result can be shown.
+    @Published var savesRunning = 0
 
     private var sessionHandle: SessionHandle?
 
@@ -65,7 +67,6 @@ class SessionViewModel: ObservableObject {
         guard let handle = sessionHandle else { return }
         listError = nil
         listIsEmpty = false
-        pageList = []
 
         do {
             let list = try await inBackground {
@@ -101,11 +102,13 @@ class SessionViewModel: ObservableObject {
     }
 
     /// Saves the text of `page`. The wiki refuses it if the same text has changed since.
-    func savePage(_ page: PageInfo, content: String, summary: String) async throws {
+    func savePage(_ page: PageInfo, listedAs listedTitle: String, content: String, summary: String) async throws {
         guard let handle = sessionHandle else {
             throw SessionError.notLoggedIn
         }
 
+        savesRunning += 1
+        defer { savesRunning -= 1 }
         try await inBackground {
             try AWBrowser.savePage(
                 handle: handle,
@@ -115,8 +118,8 @@ class SessionViewModel: ObservableObject {
                 baseRevision: page.revision
             )
         }
-        guard sessionHandle?.id == handle.id else { return }
         savedCount += 1
+        markPageAsProcessed(listedTitle)
     }
 
     /// Runs a call to the library, which waits for the wiki, without stopping the window.

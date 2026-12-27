@@ -18,6 +18,8 @@ struct EditorView: View {
     @State private var ruleSummary: String?
     @State private var isLoading = false
     @State private var reloadCount = 0
+    /// The number of the newest request.
+    @State private var request = 0
     @State private var diffHtml = ""
 
     var body: some View {
@@ -146,9 +148,16 @@ struct EditorView: View {
         }
     }
 
+    /// Starts a request. The replies to older ones may no longer change the editor.
+    private func beginRequest() -> Int {
+        request += 1
+        isLoading = true
+        return request
+    }
+
     private func loadPage() async {
         guard !Task.isCancelled else { return }
-        isLoading = true
+        let current = beginRequest()
         // The text of the last page must not be saved under this title.
         page = nil
         originalText = ""
@@ -157,12 +166,12 @@ struct EditorView: View {
         resetRuleSummary()
         do {
             let pageInfo = try await sessionViewModel.getPage(title: pageTitle)
-            guard !Task.isCancelled else { return }
+            guard request == current else { return }
             page = pageInfo
             originalText = pageInfo.wikitext
             modifiedText = pageInfo.wikitext
         } catch {
-            guard !Task.isCancelled else { return }
+            guard request == current else { return }
             errorMessage = "The page could not be loaded: \(errorText(error))"
         }
         isLoading = false
@@ -175,15 +184,12 @@ struct EditorView: View {
 
     private func applyRules() {
         guard !originalText.isEmpty, !isLoading else { return }
-        let (text, revision) = (modifiedText, page?.revision)
-        isLoading = true
+        let text = modifiedText
+        let current = beginRequest()
         Task {
             do {
                 let result = try await sessionViewModel.applyRules(content: text)
-                guard page?.revision == revision, modifiedText == text else {
-                    isLoading = false
-                    return
-                }
+                guard request == current else { return }
                 if result.warnings.contains("ProtectedText") {
                     errorMessage = "The rules were not applied. A rule would change text that is protected, such as a template or a comment."
                 } else if result.rulesApplied.isEmpty {
@@ -198,6 +204,7 @@ struct EditorView: View {
                     diffHtml = result.diffHtml
                 }
             } catch {
+                guard request == current else { return }
                 errorMessage = "The rules were not applied: \(errorText(error))"
             }
             isLoading = false
@@ -207,25 +214,19 @@ struct EditorView: View {
     private func savePage() {
         guard let page, !isLoading else { return }
         let (listedTitle, text, summary) = (pageTitle, modifiedText, editSummary)
-        isLoading = true
+        let current = beginRequest()
         Task {
             do {
-                try await sessionViewModel.savePage(
-                    page,
-                    content: text,
-                    summary: summary
-                )
-                sessionViewModel.markPageAsProcessed(listedTitle)
+                try await sessionViewModel.savePage(page, listedAs: listedTitle, content: text, summary: summary)
                 // The next save must start from the text that is on the wiki now.
-                if self.page?.revision == page.revision {
-                    // Loading it also turns off isLoading.
-                    reloadCount += 1
-                    return
-                }
+                // Loading it also turns off isLoading.
+                if request == current { reloadCount += 1 }
             } catch {
-                errorMessage = "The wiki did not confirm the save of \"\(listedTitle)\": \(errorText(error))\n\nCheck the page history before you save again."
+                // Show this even if another page is open now.
+                errorMessage =
+                    "The wiki did not confirm the save of \"\(listedTitle)\": \(errorText(error))\n\nCheck the page history before you save again."
+                if request == current { isLoading = false }
             }
-            isLoading = false
         }
     }
 

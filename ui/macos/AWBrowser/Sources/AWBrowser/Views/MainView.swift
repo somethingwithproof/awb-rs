@@ -37,6 +37,7 @@ struct MainView: View {
                 Button(action: { sessionViewModel.logout() }) {
                     Label("Logout", systemImage: "rectangle.portrait.and.arrow.right")
                 }
+                .disabled(sessionViewModel.savesRunning > 0)
             }
         }
         .sheet(isPresented: $showRuleEditor) {
@@ -74,7 +75,7 @@ struct PageListSidebar: View {
                 }
 
                 if let error = sessionViewModel.listError {
-                    Text(error)
+                    Text(sessionViewModel.pageList.isEmpty ? error : "\(error)\nThe previous list is still shown.")
                         .font(.caption)
                         .foregroundColor(.red)
                         .textSelection(.enabled)
