@@ -174,7 +174,7 @@ impl TransformEngine {
                             .expect(
                                 "case_insensitive_regex must be Some when case_sensitive is false",
                             )
-                            .replace_all(&text, replace.as_str())
+                            .replace_all(&text, regex::NoExpand(replace))
                             .into_owned()
                     };
                     (new, *id, comment)

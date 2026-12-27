@@ -6,8 +6,8 @@ use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
 use awb_domain::types::{Namespace, PageContent, Title};
 use awb_domain::warnings::Warning;
 use awb_engine::bot_policy::{BotPolicyResult, check_bot_allowed};
-use awb_engine::diff_engine::{compute_diff, to_unified};
-use awb_engine::transform::large_change;
+use awb_engine::diff_engine::to_unified;
+use awb_engine::transform::TransformEngine;
 use awb_mw_api::client::{EditRequest, MediaWikiClient, edit_timestamp};
 use awb_security::CredentialPort;
 use chrono::Utc;
@@ -36,6 +36,7 @@ pub struct RunArgs {
     pub wiki: Url,
     pub profile_path: PathBuf,
     pub pages_path: PathBuf,
+    pub rules_path: PathBuf,
     pub batch: bool,
     pub max_edits: u32,
     pub allow_large_changes: bool,
@@ -61,7 +62,8 @@ pub async fn run(args: RunArgs, cred_store: &dyn CredentialPort) -> Result<()> {
     ));
     super::emit_stdout_line("");
 
-    // Before signing in, so that a bad list stops the run early.
+    // Before signing in, so that a bad file stops the run early.
+    let engine = super::load_rules(&args.rules_path).await?;
     let titles = super::list::read_page_list(&args.pages_path, cat).await?;
 
     let (client, _password, account) = super::connect_authenticated_client(
@@ -73,12 +75,13 @@ pub async fn run(args: RunArgs, cred_store: &dyn CredentialPort) -> Result<()> {
     )
     .await?;
 
-    run_workflow(&client, &args, &account, &titles, cat).await
+    run_workflow(&client, &args, &engine, &account, &titles, cat).await
 }
 
 async fn run_workflow<C: MediaWikiClient>(
     client: &C,
     args: &RunArgs,
+    engine: &TransformEngine,
     account: &str,
     titles: &[Title],
     cat: &Catalog,
@@ -169,10 +172,9 @@ async fn run_workflow<C: MediaWikiClient>(
             continue;
         }
 
-        // Apply transformations (simplified - in real usage would use awb_engine rules)
-        let new_text = apply_simple_transform(&page.wikitext);
+        let plan = engine.apply(&page);
 
-        if new_text == page.wikitext {
+        if plan.new_wikitext == page.wikitext {
             pb.println(format!(
                 "  {} {}",
                 style("→").dim(),
@@ -183,9 +185,7 @@ async fn run_workflow<C: MediaWikiClient>(
             continue;
         }
 
-        // Compute diff
-        let diff_ops = compute_diff(&page.wikitext, &new_text);
-        let unified_diff = to_unified(&diff_ops, 3);
+        let unified_diff = to_unified(&plan.diff_ops, 3);
 
         // Show diff
         pb.println(format!(
@@ -204,11 +204,19 @@ async fn run_workflow<C: MediaWikiClient>(
         }
         pb.println(style("─".repeat(60)).dim().to_string());
 
+        let unwanted = plan.warnings.iter().find_map(|warning| match warning {
+            Warning::LargeChange { added, removed, .. } if !args.allow_large_changes => Some(
+                format!("large change: {added} bytes added, {removed} removed"),
+            ),
+            _ => None,
+        });
+        let unwanted = unwanted.or_else(|| {
+            plan.is_cosmetic_only
+                .then(|| "the change is cosmetic only".to_string())
+        });
         if args.batch
-            && !args.allow_large_changes
-            && let Some(Warning::LargeChange { added, removed, .. }) = large_change(&diff_ops)
+            && let Some(reason) = unwanted
         {
-            let reason = format!("large change: {added} bytes added, {removed} removed");
             print_skipped(&pb, title, &reason, cat);
             skipped_count += 1;
             pb.inc(1);
@@ -264,8 +272,8 @@ async fn run_workflow<C: MediaWikiClient>(
         if should_save {
             let edit_request = EditRequest {
                 title: title.clone(),
-                text: new_text,
-                summary: "AWB-RS automated edit".to_string(),
+                text: plan.new_wikitext,
+                summary: plan.summary,
                 minor: true,
                 bot: true,
                 base_revision: page.revision,
@@ -359,15 +367,12 @@ fn print_skipped(pb: &ProgressBar, title: &Title, reason: &str, cat: &Catalog) {
     ));
 }
 
-fn apply_simple_transform(wikitext: &str) -> String {
-    // Simple example transformation: fix double spaces
-    wikitext.replace("  ", " ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::test_support::{MockMwClient, TestTempDir, write_test_profile};
+    use crate::commands::test_support::{
+        MockMwClient, TestTempDir, double_space_rule, write_test_profile, write_test_rules,
+    };
     use awb_security::InMemoryCredentialStore;
 
     fn test_args(batch: bool, dry_run: bool) -> RunArgs {
@@ -375,6 +380,7 @@ mod tests {
             wiki: Url::parse("https://wiki.example/api.php").unwrap(),
             profile_path: PathBuf::new(),
             pages_path: PathBuf::new(),
+            rules_path: PathBuf::new(),
             batch,
             max_edits: 25,
             allow_large_changes: false,
@@ -391,9 +397,17 @@ mod tests {
             .iter()
             .map(|page| Title::new(Namespace::MAIN, *page))
             .collect();
-        run_workflow(&client, &args, "Example bot", &titles, Locale::En.catalog())
-            .await
-            .expect("batch workflow succeeds");
+        let engine = double_space_rule();
+        run_workflow(
+            &client,
+            &args,
+            &engine,
+            "Example bot",
+            &titles,
+            Locale::En.catalog(),
+        )
+        .await
+        .expect("batch workflow succeeds");
         client.edits.into_inner()
     }
 
@@ -436,9 +450,17 @@ mod tests {
         let titles = pages.map(|page| Title::new(Namespace::MAIN, page));
 
         let args = test_args(true, false);
-        run_workflow(&client, &args, "Bot", &titles, Locale::En.catalog())
-            .await
-            .expect("stops without an error");
+        let engine = double_space_rule();
+        run_workflow(
+            &client,
+            &args,
+            &engine,
+            "Bot",
+            &titles,
+            Locale::En.catalog(),
+        )
+        .await
+        .expect("stops without an error");
 
         assert_eq!(client.edits.into_inner(), 3);
     }
@@ -499,10 +521,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_apply_simple_transform() {
-        assert_eq!(apply_simple_transform("Hello  world"), "Hello world");
-        assert_eq!(apply_simple_transform("No changes"), "No changes");
+    #[tokio::test]
+    async fn test_batch_skips_cosmetic_changes() {
+        let engine = awb_engine::rules_file::parse("fixes = [\"trailing_whitespace\"]").unwrap();
+        let mut client = MockMwClient::new();
+        client.add_page("Page", "text   \nmore");
+        let titles = [Title::new(Namespace::MAIN, "Page")];
+        let args = test_args(true, false);
+        run_workflow(
+            &client,
+            &args,
+            &engine,
+            "Bot",
+            &titles,
+            Locale::En.catalog(),
+        )
+        .await
+        .expect("batch workflow succeeds");
+        assert_eq!(client.edits.into_inner(), 0);
     }
 
     #[tokio::test]
@@ -514,6 +550,7 @@ mod tests {
         let missing = tmp.path().join("nonexistent.toml");
         let pages = tmp.path().join("pages.txt");
         std::fs::write(&pages, "Page\n").expect("write pages file");
+        let rules = write_test_rules(tmp.path());
         for (batch, dry_run, locale) in [
             (false, true, Locale::En),
             (true, false, Locale::De),
@@ -525,6 +562,7 @@ mod tests {
                     wiki: wiki.clone(),
                     profile_path: missing.clone(),
                     pages_path: pages.clone(),
+                    rules_path: rules.clone(),
                     batch,
                     max_edits: 25,
                     allow_large_changes: false,
@@ -540,6 +578,21 @@ mod tests {
             assert!(err.to_string().contains(cat.err_load_profile));
         }
 
+        // Bad rules are refused before the profile is read.
+        let bad = tmp.path().join("bad.toml");
+        std::fs::write(&bad, "").expect("write rules file");
+        let args = RunArgs {
+            profile_path: missing,
+            pages_path: pages.clone(),
+            rules_path: bad,
+            ..test_args(true, false)
+        };
+        let err = run(args, &store).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Cannot use the rules file"),
+            "{err}"
+        );
+
         let valid = tmp.path().join("profiles.toml");
         write_test_profile(&valid, "bot-main", &wiki);
         let cat = Locale::Es.catalog();
@@ -548,6 +601,7 @@ mod tests {
                 wiki: wiki.clone(),
                 profile_path: valid.clone(),
                 pages_path: pages.clone(),
+                rules_path: rules.clone(),
                 batch: false,
                 max_edits: 25,
                 allow_large_changes: false,
@@ -569,6 +623,7 @@ mod tests {
                 wiki,
                 profile_path: valid,
                 pages_path: pages,
+                rules_path: rules.clone(),
                 batch: true,
                 max_edits: 25,
                 allow_large_changes: false,
@@ -593,6 +648,7 @@ mod tests {
         let err = run_workflow(
             &client,
             &test_args(true, false),
+            &double_space_rule(),
             "Example bot",
             &titles,
             Locale::En.catalog(),
@@ -618,6 +674,7 @@ mod tests {
         run_workflow(
             &client,
             &test_args(false, true),
+            &double_space_rule(),
             "Example bot",
             &titles,
             Locale::De.catalog(),
@@ -629,6 +686,7 @@ mod tests {
         run_workflow(
             &client,
             &test_args(true, false),
+            &double_space_rule(),
             "Example bot",
             &titles,
             Locale::Ja.catalog(),
@@ -641,6 +699,7 @@ mod tests {
         run_workflow(
             &client,
             &test_args(true, false),
+            &double_space_rule(),
             "Example bot",
             &titles,
             Locale::Fr.catalog(),

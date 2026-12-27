@@ -4,13 +4,10 @@
 use anyhow::{Context, Result};
 use awb_bot::{BotConfig, BotRunner, Checkpoint};
 use awb_domain::i18n::{Catalog, Locale, fmt1};
-use awb_domain::rules::RuleSet;
-use awb_engine::general_fixes::FixRegistry;
 use awb_engine::transform::TransformEngine;
 use awb_mw_api::client::MediaWikiClient;
 use awb_security::CredentialPort;
 use console::style;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -19,6 +16,7 @@ pub struct BotRunArgs {
     pub wiki: Url,
     pub profile_path: PathBuf,
     pub pages_path: PathBuf,
+    pub rules_path: PathBuf,
     pub max_edits: u32,
     pub allow_large_changes: bool,
     pub ignore_talk_messages: bool,
@@ -89,7 +87,8 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
     super::emit_stdout_line(&format!("{}: {}", cat.label_max_edits, args.max_edits));
     super::emit_stdout_line("");
 
-    // Before signing in, so that a bad list stops the run early.
+    // Before signing in, so that a bad file stops the run early.
+    let engine = super::load_rules(&args.rules_path).await?;
     let pages: Vec<String> = super::list::read_page_list(&args.pages_path, cat)
         .await?
         .into_iter()
@@ -110,7 +109,16 @@ pub async fn run(args: BotRunArgs, cred_store: &dyn CredentialPort) -> Result<()
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
     ));
 
-    execute_bot_run(client, password, account, &args, pages, &report_path, cat).await
+    execute_bot_run(
+        client,
+        password,
+        account,
+        &args,
+        engine,
+        pages,
+        &report_path,
+    )
+    .await
 }
 
 async fn execute_bot_run<C: MediaWikiClient>(
@@ -118,18 +126,11 @@ async fn execute_bot_run<C: MediaWikiClient>(
     password: String,
     account: String,
     args: &BotRunArgs,
+    engine: TransformEngine,
     pages: Vec<String>,
     report_path: &Path,
-    cat: &Catalog,
 ) -> Result<()> {
-    // Load rules and build engine
-    let ruleset = RuleSet::new(); // In production, load from profile
-    let registry = FixRegistry::with_defaults();
-    let enabled_fixes = HashSet::new(); // In production, load from profile
-
-    let engine =
-        TransformEngine::new(&ruleset, registry, enabled_fixes).context(cat.err_create_engine)?;
-
+    let cat = args.locale.catalog();
     println!(
         "{}",
         fmt1(cat.msg_processing_pages, "count", &pages.len().to_string())
@@ -149,7 +150,8 @@ async fn execute_bot_run<C: MediaWikiClient>(
 
     // Load or create checkpoint
     let mode = if args.dry_run { "dry run" } else { "edits" };
-    let job = format!("{} ({mode})", args.wiki);
+    let rules = args.rules_path.file_name().unwrap_or_default();
+    let job = format!("{} ({mode}, {})", args.wiki, rules.display());
     let checkpoint = load_or_create_checkpoint(args.checkpoint_path.as_deref(), &job, cat)?;
 
     // Create and run bot
@@ -226,7 +228,9 @@ async fn execute_bot_run<C: MediaWikiClient>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::test_support::{TestTempDir, write_test_profile};
+    use crate::commands::test_support::{
+        TestTempDir, double_space_rule, write_test_profile, write_test_rules,
+    };
     use awb_security::InMemoryCredentialStore;
 
     #[test]
@@ -284,10 +288,12 @@ mod tests {
         let missing = tmp.path().join("missing.toml");
         let pages = tmp.path().join("pages.txt");
         std::fs::write(&pages, "Page\n").expect("write pages file");
+        let rules = write_test_rules(tmp.path());
         let args = BotRunArgs {
             wiki: wiki.clone(),
             profile_path: missing,
             pages_path: pages.clone(),
+            rules_path: rules.clone(),
             max_edits: 5,
             allow_large_changes: false,
             ignore_talk_messages: false,
@@ -311,6 +317,7 @@ mod tests {
             wiki: wiki.clone(),
             profile_path: valid.clone(),
             pages_path: pages.clone(),
+            rules_path: rules.clone(),
             max_edits: 25,
             allow_large_changes: false,
             ignore_talk_messages: false,
@@ -334,6 +341,7 @@ mod tests {
             wiki,
             profile_path: valid,
             pages_path: pages,
+            rules_path: rules.clone(),
             max_edits: 25,
             allow_large_changes: false,
             ignore_talk_messages: false,
@@ -370,6 +378,7 @@ mod tests {
             wiki: wiki.clone(),
             profile_path: tmp.path().join("profiles.toml"),
             pages_path: tmp.path().join("pages.txt"),
+            rules_path: tmp.path().join("rules.toml"),
             max_edits: 5,
             allow_large_changes: false,
             ignore_talk_messages: false,
@@ -387,9 +396,9 @@ mod tests {
             crate::commands::test_support::dummy_credential(),
             "Example bot".to_string(),
             &args,
+            double_space_rule(),
             vec!["Page 1".to_string(), "Page 2".to_string()],
             &report_path,
-            Locale::De.catalog(),
         )
         .await
         .expect("fresh bot run succeeds");
@@ -406,9 +415,9 @@ mod tests {
             crate::commands::test_support::dummy_credential(),
             "Example bot".to_string(),
             &args,
+            double_space_rule(),
             vec!["Page 1".to_string(), "Page 2".to_string()],
             &report_path2,
-            Locale::Ja.catalog(),
         )
         .await
         .expect("resumed bot run succeeds");
@@ -424,9 +433,28 @@ mod tests {
             crate::commands::test_support::dummy_credential(),
             "Example bot".to_string(),
             &args,
+            double_space_rule(),
             vec!["Page 1".to_string()],
             &report_path2,
-            Locale::En.catalog(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("another job"), "{err}");
+
+        // Nor must the progress with other rules.
+        let args = BotRunArgs {
+            dry_run: true,
+            rules_path: tmp.path().join("other.toml"),
+            ..args
+        };
+        let err = execute_bot_run(
+            MockMwClient::new(),
+            crate::commands::test_support::dummy_credential(),
+            "Example bot".to_string(),
+            &args,
+            double_space_rule(),
+            vec!["Page 1".to_string()],
+            &report_path2,
         )
         .await
         .unwrap_err();

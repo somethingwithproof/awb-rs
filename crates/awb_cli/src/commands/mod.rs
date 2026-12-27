@@ -8,6 +8,18 @@ pub mod login;
 pub mod oauth;
 pub mod run;
 
+/// Reads the rules for `run` and `bot`.
+async fn load_rules(
+    path: &std::path::Path,
+) -> anyhow::Result<awb_engine::transform::TransformEngine> {
+    use anyhow::Context;
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .with_context(|| format!("Cannot read the rules file {}", path.display()))?;
+    awb_engine::rules_file::parse(&text)
+        .with_context(|| format!("Cannot use the rules file {}", path.display()))
+}
+
 use anyhow::{Context, Result};
 use awb_domain::i18n::Catalog;
 use awb_domain::profile::AuthMethod;
@@ -217,6 +229,19 @@ pub(crate) mod test_support {
             .finish()
             .to_string()
     }
+
+    /// An engine that changes two spaces to one.
+    pub(crate) fn double_space_rule() -> awb_engine::transform::TransformEngine {
+        awb_engine::rules_file::parse(DOUBLE_SPACE_RULE).expect("valid rules")
+    }
+
+    pub(crate) fn write_test_rules(dir: &Path) -> PathBuf {
+        let path = dir.join("rules.toml");
+        std::fs::write(&path, DOUBLE_SPACE_RULE).expect("write rules file");
+        path
+    }
+
+    const DOUBLE_SPACE_RULE: &str = "[[rules]]\nfind = \"  \"\nreplace = \" \"";
 
     pub(crate) fn write_test_profile(path: &Path, id: &str, wiki: &Url) {
         let store = TomlConfigStore::new(path);

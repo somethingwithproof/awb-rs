@@ -75,6 +75,10 @@ enum Commands {
         #[arg(long)]
         pages: PathBuf,
 
+        /// File with the rules to apply (TOML)
+        #[arg(long)]
+        rules: PathBuf,
+
         /// Batch mode (save without asking)
         #[arg(long)]
         batch: bool,
@@ -124,6 +128,10 @@ enum Commands {
         /// File with the pages to work on, one title per line
         #[arg(long)]
         pages: PathBuf,
+
+        /// File with the rules to apply (TOML)
+        #[arg(long)]
+        rules: PathBuf,
 
         /// Maximum number of edits
         #[arg(long, default_value_t = DEFAULT_MAX_EDITS)]
@@ -270,6 +278,7 @@ async fn main() -> Result<()> {
             wiki,
             profile,
             pages,
+            rules,
             batch,
             max_edits,
             allow_large_changes,
@@ -281,6 +290,7 @@ async fn main() -> Result<()> {
                 wiki,
                 profile_path: profile,
                 pages_path: pages,
+                rules_path: rules,
                 batch,
                 max_edits,
                 allow_large_changes,
@@ -298,6 +308,7 @@ async fn main() -> Result<()> {
             wiki,
             profile,
             pages,
+            rules,
             max_edits,
             allow_large_changes,
             ignore_talk_messages,
@@ -312,6 +323,7 @@ async fn main() -> Result<()> {
                 wiki,
                 profile_path: profile,
                 pages_path: pages,
+                rules_path: rules,
                 max_edits,
                 allow_large_changes,
                 ignore_talk_messages,
@@ -404,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn test_run_and_bot_require_a_page_list() {
+    fn test_run_and_bot_require_pages_and_rules() {
         for name in ["run", "bot"] {
             let args = [
                 "awb-rs",
@@ -419,9 +431,15 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
             assert!(err.to_string().contains("--pages"), "{err}");
+            assert!(err.to_string().contains("--rules"), "{err}");
             localized_command(Locale::En)
-                .try_get_matches_from(args.into_iter().chain(["--pages", "pages.txt"]))
-                .expect("accepted with a page list");
+                .try_get_matches_from(args.into_iter().chain([
+                    "--pages",
+                    "pages.txt",
+                    "--rules",
+                    "rules.toml",
+                ]))
+                .expect("accepted with both files");
         }
     }
 

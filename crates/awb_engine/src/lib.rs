@@ -9,6 +9,7 @@ pub mod general_fixes;
 pub mod masking;
 pub mod namespace_util;
 pub mod review;
+pub mod rules_file;
 pub mod skip;
 pub mod transform;
 pub mod typo_fix;
