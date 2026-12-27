@@ -513,7 +513,7 @@ mod tests {
     #[test]
     fn test_all_catalog_entries_non_empty_and_placeholder_parity() {
         let en = Locale::En.catalog().entries();
-        assert_eq!(en.len(), 169);
+        assert_eq!(en.len(), 168);
 
         for locale in Locale::ALL {
             let entries = locale.catalog().entries();

@@ -128,8 +128,8 @@ The command line is incomplete. `list`, `login` and `o-auth setup` do
 real work. The following do not work yet:
 
 - `run` and `bot` sign in with the password saved by `login` and open the pages
-  you list, but do not load rules from a file. They also cannot read page text
-  from MediaWiki's default response format, so they skip every page.
+  you list, but cannot read page text from MediaWiki's default response format,
+  so they skip every page.
 - `export-log` writes an export with no events.
 - `list --source watchlist` queries the watchlist without signing in, so it
   fails.
@@ -183,10 +183,51 @@ auth_method = { type = "BotPassword", username = "MyBot@awb" }
 throttle_policy = { min_edit_interval = 12, maxlag = 5, max_retries = 3, backoff_base = 2 }
 ```
 
-`run` and `bot` also need `--pages`, a text file with one page title per line.
-They stop before signing in if the file is missing or has no titles. A
-`bot --checkpoint` file works only for the same wiki, and a dry run needs its own
-file.
+`run` and `bot` also need `--pages`, a text file with one page title per line, and
+`--rules`, a TOML file with the changes to make. They stop before signing in if
+one of the files cannot be used. A `bot --checkpoint` file works only for the same
+wiki and the same rules, so use a new one after you edit the rules. A dry run
+needs its own checkpoint too.
+
+```toml
+# Optional. Put it above the rules.
+fixes = ["trailing_whitespace"]
+
+[[rules]]
+find = "recieve"
+replace = "receive"
+comment = "fix typo"   # optional, for the edit summary
+
+[[rules]]
+find = '(\d+) ?km\b'
+replace = "${1} km"
+regex = true
+ignore_case = true
+```
+
+Rules run in the order of the file, and match case unless `ignore_case` is set.
+With `regex`, `$1` or `${1}` inserts a group and `$$` is a dollar sign. Put patterns
+in single quotes, as TOML reads `"\b"` as a backspace. Patterns that can match empty
+text, such as `^`, are refused, and so are very large ones.
+
+Rules do not see templates, comments, links to files, opening tags with a name such
+as `<ref name="x">`, or text in tags such as `<nowiki>`, `<pre>`, `<code>`, `<math>`
+and `<gallery>`. A page is skipped if a rule would remove one of them, for example a
+reference with a citation template. Templates and file links without their closing
+braces or brackets are not recognized.
+
+Rules do change link targets, web addresses and quotations, so check the result
+with `--dry-run` first. A rule such as `USA` to `USA (country)` matches its own
+result, so it adds more on each run.
+
+The fixes run after the rules, and only if you name them. They are cosmetic:
+`bot` and `run --batch` skip a page if nothing else would change.
+
+| Fix | Effect |
+| --- | --- |
+| `trailing_whitespace` | Removes spaces at the end of lines |
+| `whitespace_cleanup` | The same, and removes extra blank lines |
+| `heading_spacing` | Adds a blank line before headings |
 
 Both commands edit articles only. They skip pages with `{{nobots}}`, and pages
 with a `{{bots}}` template that excludes the signed-in account, `AWB` or
@@ -201,7 +242,8 @@ merged. `bot` and `run --batch` save without asking, so they have more limits:
 | Stop when the account has new talk page messages, checked at most once a minute | `--ignore-talk-messages` |
 
 They also stop when the wiki refuses three edits in a row, not counting
-protected or deleted pages. In languages written without spaces, a small fix
+protected or deleted pages. If a resumed `bot` run stops at the same pages again,
+remove them from the list. In languages written without spaces, a small fix
 counts as a change of the whole sentence or paragraph.
 
 Get the permission that your wiki requires for automated edits first. These
@@ -209,7 +251,7 @@ commands do not check it.
 
 ```bash
 awb-rs run --wiki https://en.wikipedia.org/w/api.php --profile bot.toml \
-  --pages pages.txt --dry-run
+  --pages pages.txt --rules rules.toml --dry-run
 ```
 
 ### Listing pages

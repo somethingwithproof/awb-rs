@@ -315,22 +315,9 @@ impl FixModule for HeadingSpacing {
                 && line.trim_start().starts_with("==")
                 && line.trim_start().chars().take_while(|&c| c == '=').count() >= 2;
 
-            if is_heading && i > 0 {
-                // Check if there's any actual content before this heading
-                let has_preceding_content = lines[..i].iter().any(|l| !l.trim().is_empty());
-
-                if !has_preceding_content {
-                    // Heading is at BOS (only whitespace before it) - don't add blank line
-                    // This prevents cosmetic-only edits at beginning of string
-                } else {
-                    let prev_line = lines[i - 1];
-                    if !prev_line.trim().is_empty() {
-                        // Previous line has content, add blank line before heading
-                        result_lines.push("");
-                        changed = true;
-                    }
-                    // If prev_line is empty, blank line already exists - no action needed
-                }
+            if is_heading && i > 0 && !lines[i - 1].trim().is_empty() {
+                result_lines.push("");
+                changed = true;
             }
 
             result_lines.push(line);
@@ -457,9 +444,7 @@ impl FixModule for CategorySorting {
         0
     }
     fn apply<'a>(&self, text: &'a str, _ctx: &FixContext) -> Cow<'a, str> {
-        // PLACEHOLDER uses \x02 prefix to avoid collision with masking sentinels (\x00 prefix).
-        // This is safe because masking runs at a higher level and category sorting operates
-        // on already-masked text where sentinel regions are replaced with \x00\x01AWB_MASK_* tokens.
+        // Masking sentinels are private-use characters, so they cannot collide with this.
         const PLACEHOLDER: &str = "\x02AWB_SORT_PLACEHOLDER\x02";
 
         // Fail closed: if input already contains the placeholder, do not modify
@@ -548,7 +533,7 @@ impl FixModule for CategorySorting {
 /// operations, because their parameters require specialized understanding of citation syntax.
 ///
 /// When masking runs:
-/// - All `{{cite ...}}` templates are replaced with masking sentinels (`\x00\x01AWB_MASK_*`)
+/// - All `{{cite ...}}` templates are replaced with masking sentinels (private-use characters)
 /// - This fix sees only the masked text, not the original template content
 /// - Parameter renames like `accessdate` → `access-date` are **not applied**
 /// - The fix returns the text unchanged
