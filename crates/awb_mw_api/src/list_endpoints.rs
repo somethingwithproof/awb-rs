@@ -26,16 +26,24 @@ pub fn parse_list_response(resp: &serde_json::Value, list_key: &str) -> Vec<Titl
 
 /// Get the continuation token from a response
 pub fn get_continue_token(resp: &serde_json::Value, key: &str) -> Option<String> {
-    resp["continue"][key].as_str().map(String::from)
+    match &resp["continue"][key] {
+        serde_json::Value::String(token) => Some(token.clone()),
+        // Searches continue at a number.
+        serde_json::Value::Number(offset) => Some(offset.to_string()),
+        _ => None,
+    }
 }
 
-/// Fetch all pages from a list endpoint using continuation
+/// Fetch pages from a list endpoint using continuation.
+///
+/// Stops as soon as `limit` titles are read; 0 reads the whole list.
 pub async fn fetch_all_pages(
     client: &reqwest::Client,
     api_url: &url::Url,
     base_params: &[(&str, &str)],
     list_key: &str,
     continue_key: &str,
+    limit: usize,
 ) -> Result<Vec<Title>, MwApiError> {
     let mut all_titles = Vec::new();
     let mut continue_token: Option<String> = None;
@@ -71,8 +79,18 @@ pub async fn fetch_all_pages(
 
         let titles = parse_list_response(&resp, list_key);
         all_titles.extend(titles);
+        if limit > 0 && all_titles.len() >= limit {
+            all_titles.truncate(limit);
+            break;
+        }
 
         match get_continue_token(&resp, continue_key) {
+            Some(token) if continue_token.as_ref() == Some(&token) => {
+                return Err(MwApiError::ApiError {
+                    code: "repeated-continue".to_string(),
+                    info: format!("The wiki sent the position {token} twice"),
+                });
+            }
             Some(token) => continue_token = Some(token),
             None => break,
         }
@@ -118,14 +136,15 @@ pub async fn fetch_watchlist(
         ("wrlimit", &limit_str),
     ];
 
-    let mut titles =
-        fetch_all_pages(client, api_url, &base_params, "watchlistraw", "wrcontinue").await?;
-
-    if limit > 0 && titles.len() > limit as usize {
-        titles.truncate(limit as usize);
-    }
-
-    Ok(titles)
+    fetch_all_pages(
+        client,
+        api_url,
+        &base_params,
+        "watchlistraw",
+        "wrcontinue",
+        limit as usize,
+    )
+    .await
 }
 
 /// Fetch pages from a user's contributions
@@ -168,12 +187,13 @@ pub async fn fetch_user_contributions(
         ("uclimit", &limit_str),
     ];
 
-    let mut titles =
-        fetch_all_pages(client, api_url, &base_params, "usercontribs", "uccontinue").await?;
-
-    if limit > 0 && titles.len() > limit as usize {
-        titles.truncate(limit as usize);
-    }
-
-    Ok(titles)
+    fetch_all_pages(
+        client,
+        api_url,
+        &base_params,
+        "usercontribs",
+        "uccontinue",
+        limit as usize,
+    )
+    .await
 }
