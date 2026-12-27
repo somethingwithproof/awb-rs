@@ -76,6 +76,8 @@ struct EditorView: View {
                                 .font(.system(.body, design: .monospaced))
                         }
                     }
+                    // A reply from the wiki replaces this text.
+                    .disabled(isLoading)
                 }
             }
 
@@ -99,7 +101,7 @@ struct EditorView: View {
                         modifiedText = originalText
                         resetRuleSummary()
                     }
-                    .disabled(modifiedText == originalText)
+                    .disabled(isLoading || modifiedText == originalText)
 
                     Spacer()
 
@@ -221,7 +223,7 @@ struct EditorView: View {
                     return
                 }
             } catch {
-                errorMessage = "The wiki did not confirm the save: \(errorText(error))\n\nCheck the page history before you save again."
+                errorMessage = "The wiki did not confirm the save of \"\(listedTitle)\": \(errorText(error))\n\nCheck the page history before you save again."
             }
             isLoading = false
         }

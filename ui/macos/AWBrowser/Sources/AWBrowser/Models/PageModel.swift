@@ -45,12 +45,14 @@ struct RuleSet: Encodable {
 
     /// Leaves out rules that are switched off or have nothing to find.
     init(_ items: [RuleItem]) {
+        // Pages have no carriage returns, but pasted text can.
+        func text(_ value: String) -> String { value.replacingOccurrences(of: "\r\n", with: "\n") }
         rules = items.filter { $0.enabled && !$0.find.isEmpty }.enumerated().map { order, item in
             Rule(
                 id: item.id, enabled: true, order: order,
                 kind: item.isRegex
-                    ? .Regex(pattern: item.find, replacement: item.replace, case_insensitive: !item.caseSensitive)
-                    : .Plain(find: item.find, replace: item.replace, case_sensitive: item.caseSensitive),
+                    ? .Regex(pattern: text(item.find), replacement: text(item.replace), case_insensitive: !item.caseSensitive)
+                    : .Plain(find: text(item.find), replace: text(item.replace), case_sensitive: item.caseSensitive),
                 comment_fragment: item.comment.isEmpty ? nil : item.comment)
         }
     }

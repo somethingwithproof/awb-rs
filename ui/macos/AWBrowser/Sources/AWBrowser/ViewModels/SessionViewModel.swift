@@ -30,11 +30,13 @@ class SessionViewModel: ObservableObject {
             username: username,
             password: password
         )
-
-        self.sessionHandle = handle
-
-        // Attempt login
-        try AWBrowser.login(handle: handle)
+        do {
+            try await inBackground { try AWBrowser.login(handle: handle) }
+        } catch {
+            try? AWBrowser.destroySession(handle: handle)
+            throw error
+        }
+        sessionHandle = handle
 
         // Update state
         self.wikiUrl = wikiUrl
@@ -66,10 +68,15 @@ class SessionViewModel: ObservableObject {
         pageList = []
 
         do {
-            let list = try AWBrowser.fetchList(handle: handle, source: source.rawValue, query: query)
+            let list = try await inBackground {
+                try AWBrowser.fetchList(handle: handle, source: source.rawValue, query: query)
+            }
+            // The user may have signed out in the meantime.
+            guard sessionHandle?.id == handle.id else { return }
             pageList = list
             listIsEmpty = list.isEmpty
         } catch {
+            guard sessionHandle?.id == handle.id else { return }
             listError = errorText(error)
         }
     }
@@ -79,7 +86,7 @@ class SessionViewModel: ObservableObject {
             throw SessionError.notLoggedIn
         }
 
-        return try AWBrowser.getPage(handle: handle, title: title)
+        return try await inBackground { try AWBrowser.getPage(handle: handle, title: title) }
     }
 
     func applyRules(content: String) async throws -> TransformResult {
@@ -87,7 +94,10 @@ class SessionViewModel: ObservableObject {
             throw SessionError.notLoggedIn
         }
 
-        return try AWBrowser.applyRules(handle: handle, content: content, rulesJson: RuleSet(rules).json())
+        let json = try RuleSet(rules).json()
+        return try await inBackground {
+            try AWBrowser.applyRules(handle: handle, content: content, rulesJson: json)
+        }
     }
 
     /// Saves the text of `page`. The wiki refuses it if the same text has changed since.
@@ -96,14 +106,22 @@ class SessionViewModel: ObservableObject {
             throw SessionError.notLoggedIn
         }
 
-        try AWBrowser.savePage(
-            handle: handle,
-            title: page.title,
-            content: content,
-            summary: summary,
-            baseRevision: page.revision
-        )
+        try await inBackground {
+            try AWBrowser.savePage(
+                handle: handle,
+                title: page.title,
+                content: content,
+                summary: summary,
+                baseRevision: page.revision
+            )
+        }
+        guard sessionHandle?.id == handle.id else { return }
         savedCount += 1
+    }
+
+    /// Runs a call to the library, which waits for the wiki, without stopping the window.
+    private func inBackground<T: Sendable>(_ call: @escaping @Sendable () throws -> T) async throws -> T {
+        try await Task.detached(operation: call).value
     }
 
     /// The address of a page on the wiki, next to the wiki's api.php.
