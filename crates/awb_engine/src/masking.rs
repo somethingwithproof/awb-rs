@@ -3,18 +3,18 @@
 
 //! Masking engine: protects regions of wikitext that must not be transformed.
 //!
-//! The mask→transform→unmask pattern ensures that content inside `<nowiki>`,
-//! `<pre>`, `<code>`, `<syntaxhighlight>`, `<math>`, `<source>`, HTML comments,
-//! `{{templates}}`, and `[[File:…]]/[[Image:…]]` links is never altered by
-//! general fixes or find-and-replace rules.
+//! The mask→transform→unmask pattern ensures that comments, templates, links to files
+//! and the text in some tags are never altered by general fixes or find-and-replace
+//! rules. `mask` lists them.
 //!
 //! Guarantees:
-//! - Single-pass scan for mask extraction.
-//! - Sentinel tokens are guaranteed absent from the original text.
+//! - The time to mask a text grows with its length, also if nothing in it is closed.
+//! - Sentinels are guaranteed absent from the original text.
 //! - Exact byte restoration on unmask.
-//! - If any sentinel leaks or restoration count mismatches → return original text (fail closed).
+//! - If a sentinel is missing or doubled → return original text (fail closed).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 /// Each region is replaced with one character from a private-use plane: the first
 /// region with `FIRST`, the next with the character after it, and so on. A rule that
@@ -91,7 +91,8 @@ impl MaskedText {
 ///
 /// Protected regions (in scan order):
 /// 1. HTML comments: `<!-- ... -->`
-/// 2. The extension tags in `EXTENSION_TAGS`, and `<ref name="...">` without the text
+/// 2. The extension tags in `EXTENSION_TAGS`, and the tags in `NAMED_TAGS` without the
+///    text that follows them
 /// 3. Templates: `{{...}}` (brace-depth tracking)
 /// 4. Links to files: `[[File:...]]`, and other names that end like a file
 ///
@@ -108,11 +109,12 @@ pub fn mask(text: &str) -> MaskedText {
         return blocked;
     }
 
+    let mut scanner = Scanner::new(text);
     let mut regions: Vec<String> = Vec::new();
     let mut result = String::with_capacity(text.len());
     let mut i = 0;
     while let Some(c) = text[i..].chars().next() {
-        if let Some(end) = protected_region(text, i) {
+        if let Some(end) = scanner.protected_region(i) {
             let Some(sentinel) = sentinel(regions.len()) else {
                 return blocked;
             };
@@ -133,34 +135,153 @@ pub fn mask(text: &str) -> MaskedText {
     }
 }
 
-/// Returns the end of the protected region that starts at `start`, if there is one.
-fn protected_region(text: &str, start: usize) -> Option<usize> {
-    let rest = &text[start..];
-    if rest.starts_with('<') {
-        find_comment_or_tag(text, start).or_else(|| find_ref_tag(text, start))
-    } else if rest.starts_with("{{") {
-        find_matching_braces(text, start)
-    } else if rest.starts_with("[[") && is_file_link(text, start) {
-        find_matching_brackets(text.as_bytes(), start)
-    } else {
-        None
-    }
+/// The first match of something at or after `from`, as its start and end.
+#[derive(Clone, Copy)]
+struct Search {
+    from: usize,
+    found: Option<(usize, usize)>,
 }
 
-fn find_comment_or_tag(text: &str, start: usize) -> Option<usize> {
-    if text[start..].starts_with("<!--") {
-        return find_bytes(text.as_bytes(), start + 4, b"-->").map(|end| end + 3);
-    }
-    try_match_extension_tag(text, start)
+/// Finds protected regions. It remembers the last searches, as a page with many
+/// unclosed tags would otherwise be searched to its end for each of them.
+struct Scanner<'a> {
+    text: &'a str,
+    /// The ends of `{{...}}` and `[[...]]`, by their start.
+    pairs: HashMap<usize, usize>,
+    comment_end: Option<Search>,
+    tag_end: Option<Search>,
+    closing_tags: [Option<Search>; EXTENSION_TAGS.len()],
 }
 
-/// The opening tag of a named reference. Its name can also be used in a template,
-/// where it stays the same.
-fn find_ref_tag(text: &str, start: usize) -> Option<usize> {
-    let rest = &text[start..];
-    let is_ref = rest.get(..4)?.eq_ignore_ascii_case("<ref");
-    (is_ref && rest[4..].starts_with(char::is_whitespace))
-        .then(|| rest.find('>').map(|end| start + end + 1))?
+/// Returns the remembered match if it is also the first one at or after `from`.
+fn search(
+    memory: &mut Option<Search>,
+    from: usize,
+    find: impl FnOnce() -> Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    if let Some(last) = memory
+        && last.from <= from
+        && last.found.is_none_or(|(start, _)| from <= start)
+    {
+        return last.found;
+    }
+    let found = find();
+    *memory = Some(Search { from, found });
+    found
+}
+
+impl<'a> Scanner<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut scanner = Self {
+            text,
+            pairs: HashMap::new(),
+            comment_end: None,
+            tag_end: None,
+            closing_tags: [None; EXTENSION_TAGS.len()],
+        };
+        scanner.find_pairs();
+        scanner
+    }
+
+    /// Matches braces and brackets, but not those in comments and tags.
+    ///
+    /// The characters it looks for are ASCII and cannot appear as continuation bytes
+    /// in multi-byte UTF-8, so byte-level scanning is safe.
+    fn find_pairs(&mut self) {
+        let bytes = self.text.as_bytes();
+        let (mut braces, mut brackets) = (Vec::new(), Vec::new());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'<'
+                && let Some(end) = self.comment_or_tag(i)
+            {
+                i = end;
+                continue;
+            }
+            let opened = match bytes.get(i..i + 2) {
+                Some(b"{{") => {
+                    braces.push(i);
+                    None
+                }
+                Some(b"[[") => {
+                    brackets.push(i);
+                    None
+                }
+                Some(b"}}") => braces.pop(),
+                Some(b"]]") => brackets.pop(),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            i += 2;
+            if let Some(start) = opened {
+                self.pairs.insert(start, i);
+            }
+        }
+    }
+
+    /// Returns the end of the protected region that starts at `start`, if there is one.
+    fn protected_region(&mut self, start: usize) -> Option<usize> {
+        let rest = &self.text[start..];
+        if rest.starts_with('<') {
+            self.comment_or_tag(start).or_else(|| self.named_tag(start))
+        } else if rest.starts_with("{{") || (rest.starts_with("[[") && is_file_link(rest)) {
+            self.pairs.get(&start).copied()
+        } else {
+            None
+        }
+    }
+
+    fn comment_or_tag(&mut self, start: usize) -> Option<usize> {
+        let text = self.text;
+        if text[start..].starts_with("<!--") {
+            let from = start + 4;
+            return search(&mut self.comment_end, from, || {
+                text[from..]
+                    .find("-->")
+                    .map(|at| (from + at, from + at + 3))
+            })
+            .map(|(_, end)| end);
+        }
+
+        let index = EXTENSION_TAGS
+            .iter()
+            .position(|tag| starts_with_tag(&text[start..], tag))?;
+        let open_end = self.tag_end(start)?;
+        if text[..open_end].ends_with("/>") {
+            return Some(open_end);
+        }
+        search(&mut self.closing_tags[index], open_end, || {
+            find_closing_tag(text, open_end, EXTENSION_TAGS[index])
+        })
+        .map(|(_, end)| end)
+    }
+
+    /// The opening tag of a named reference or section. The name can also be used in a
+    /// template, where it stays the same.
+    fn named_tag(&mut self, start: usize) -> Option<usize> {
+        let rest = &self.text[start..];
+        let has_attributes = |tag: &&str| {
+            starts_with_tag(rest, tag) && rest[1 + tag.len()..].starts_with(char::is_whitespace)
+        };
+        NAMED_TAGS.iter().find(|tag| has_attributes(tag))?;
+        self.tag_end(start)
+    }
+
+    /// Returns the position after the next `>`.
+    ///
+    /// Known limitation: a literal `>` in an attribute (e.g., `<nowiki attr="a>b">`)
+    /// ends the tag too early.
+    fn tag_end(&mut self, start: usize) -> Option<usize> {
+        let text = self.text;
+        search(&mut self.tag_end, start, || {
+            text[start..]
+                .find('>')
+                .map(|at| (start + at, start + at + 1))
+        })
+        .map(|(_, end)| end)
+    }
 }
 
 /// Convenience: mask, transform, unmask. Returns original on any failure.
@@ -193,17 +314,6 @@ where
 
 // --- Internal helpers ---
 
-/// Find byte pattern `needle` starting from `start` in `haystack`.
-fn find_bytes(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || start + needle.len() > haystack.len() {
-        return None;
-    }
-    haystack[start..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + start)
-}
-
 /// Extension tags we protect (case-insensitive).
 const EXTENSION_TAGS: &[&str] = &[
     "nowiki",
@@ -221,38 +331,34 @@ const EXTENSION_TAGS: &[&str] = &[
     "graph",
     "mapframe",
     "maplink",
+    "imagemap",
+    "hiero",
 ];
 
-/// Try to match an extension tag at position `start` (which points to '<').
-/// Returns its end (exclusive) if matched.
-///
-/// Known limitation: attributes containing a literal `>` (e.g., `<nowiki attr="a>b">`)
-/// may cause the parser to find the closing `>` too early.
-fn try_match_extension_tag(text: &str, start: usize) -> Option<usize> {
-    let after_lt = text[start..].strip_prefix('<')?;
-    let tag = EXTENSION_TAGS.iter().find(|tag| {
-        after_lt
-            .get(..tag.len())
-            .is_some_and(|name| name.eq_ignore_ascii_case(tag))
-            && (after_lt[tag.len()..].starts_with(|c: char| c == '>' || c.is_whitespace())
-                || after_lt[tag.len()..].starts_with("/>"))
-    })?;
-    let after_name = start + 1 + tag.len();
-    let open_end = after_name + text[after_name..].find('>')? + 1;
-    if text[..open_end].ends_with("/>") {
-        return Some(open_end);
-    }
+/// Tags whose attributes we protect (case-insensitive).
+const NAMED_TAGS: &[&str] = &["ref", "section"];
 
-    // The closing tag may have spaces: </tag >
+/// Whether the text starts with the opening tag `tag` (case-insensitive).
+fn starts_with_tag(text: &str, tag: &str) -> bool {
+    let Some(name) = text.get(1..1 + tag.len()) else {
+        return false;
+    };
+    let after = &text[1 + tag.len()..];
+    text.starts_with('<')
+        && name.eq_ignore_ascii_case(tag)
+        && (after.starts_with(|c: char| c == '>' || c.is_whitespace()) || after.starts_with("/>"))
+}
+
+/// Find the first `</tag>` at or after `from`. It may have spaces: `</tag >`.
+fn find_closing_tag(text: &str, mut from: usize, tag: &str) -> Option<(usize, usize)> {
     let close = format!("</{tag}");
-    let mut from = open_end;
     loop {
-        let end = from + find_case_insensitive(&text[from..], &close)? + close.len();
-        let rest = text[end..].trim_start();
+        let start = from + find_case_insensitive(&text[from..], &close)?;
+        from = start + close.len();
+        let rest = text[from..].trim_start();
         if rest.starts_with('>') {
-            return Some(text.len() - rest.len() + 1);
+            return Some((start, text.len() - rest.len() + 1));
         }
-        from = end;
     }
 }
 
@@ -275,47 +381,15 @@ fn find_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
     None
 }
 
-/// Find matching `}}` for `{{` at position `start`. Returns exclusive end position.
-///
-/// Skips over HTML comments (`<!-- ... -->`) and extension tag blocks inside
-/// the template to avoid false matches on `}}` within those regions.
-/// SAFETY: `{`, `}` and `<` are ASCII (< 0x80) and cannot appear as continuation
-/// bytes in multi-byte UTF-8, so byte-level scanning is safe.
-fn find_matching_braces(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0i32;
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && let Some(end) = find_comment_or_tag(text, i)
-        {
-            i = end;
-        } else if bytes[i..].starts_with(b"{{") {
-            depth += 1;
-            i += 2;
-        } else if bytes[i..].starts_with(b"}}") {
-            depth -= 1;
-            i += 2;
-            if depth == 0 {
-                return Some(i);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None // Unmatched — don't mask
-}
-
-/// Check if `[[` at `start` links to a file. The namespace has another name on many
+/// Check if a text that starts with `[[` links to a file. The namespace has another name on many
 /// wikis, such as `Datei:`, so the end of the name counts too.
-fn is_file_link(text: &str, start: usize) -> bool {
+fn is_file_link(text: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
         ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".tif", ".tiff", ".xcf", ".pdf", ".djvu",
         ".ogg", ".oga", ".ogv", ".opus", ".mp3", ".wav", ".flac", ".mid", ".webm", ".mpg", ".mpeg",
         ".stl",
     ];
-    let after = &text[start + 2..];
-    let target = after
+    let target = text[2..]
         .split(['|', ']', '[', '\n'])
         .next()
         .unwrap_or_default()
@@ -326,29 +400,6 @@ fn is_file_link(text: &str, start: usize) -> bool {
     };
     matches!(namespace.trim(), "file" | "image" | "media")
         || EXTENSIONS.iter().any(|extension| name.ends_with(extension))
-}
-
-/// Find matching `]]` for `[[` at position `start`. Returns exclusive end position.
-/// Handles nested `[[...]]` inside.
-fn find_matching_brackets(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut i = start;
-    let len = bytes.len();
-    while i < len {
-        if i + 1 < len && bytes[i] == b'[' && bytes[i + 1] == b'[' {
-            depth += 1;
-            i += 2;
-        } else if i + 1 < len && bytes[i] == b']' && bytes[i + 1] == b']' {
-            depth -= 1;
-            i += 2;
-            if depth == 0 {
-                return Some(i);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -688,11 +739,40 @@ mod tests {
             "{{a|<nowiki>}}</nowiki>|b}}",
             "<ref name=\"teh\">",
             "<ref name=teh />",
+            "<section begin=teh />",
+            "<!-- ]] {{ -->",
+            "[[File:x|<nowiki>]]</nowiki>]]",
+            "{{a|{{b}}|<!-- }} --><pre>}}</PRE>}}",
         ] {
             assert_eq!(mask(text).masked.chars().count(), 1, "{text}");
         }
         for text in ["<ref>teh</ref>", "[[Wikipedia:x]]", "[[x.jpg]]"] {
             assert_eq!(mask(text).masked, text);
         }
+    }
+
+    #[test]
+    fn test_unclosed_text_is_masked_fast() {
+        let start = std::time::Instant::now();
+        for part in [
+            "{{a <pre> ",
+            "{{a ",
+            "<pre> ",
+            "<pre ",
+            "<!-- ",
+            "{{a <!-- ",
+            "[[File:a ",
+            "<ref a ",
+            "<pre></pre ",
+            "{{a <pre></pre> ",
+        ] {
+            let mut text = part.repeat(500_000 / part.len());
+            for end in ["", ">", "}}"] {
+                text.push_str(end);
+                assert_eq!(mask(&text).unmask(), text);
+            }
+        }
+        // This took hours when each part was searched to the end of the text.
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
 }

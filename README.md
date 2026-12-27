@@ -210,10 +210,11 @@ With `regex`, `$1` or `${1}` inserts a group and `$$` is a dollar sign. Put patt
 in single quotes, as TOML reads `"\b"` as a backspace. Patterns that can match empty
 text, such as `^`, are refused, and so are very large ones.
 
-Rules do not see templates, comments, links to files, the names of references, or
-text in tags such as `<nowiki>`, `<pre>`, `<code>`, `<math>` and `<gallery>`. A page
-is skipped if a rule would remove one of them, for example a reference with a
-citation template. A template without its closing braces is not recognized.
+Rules do not see templates, comments, links to files, opening tags with a name such
+as `<ref name="x">`, or text in tags such as `<nowiki>`, `<pre>`, `<code>`, `<math>`
+and `<gallery>`. A page is skipped if a rule would remove one of them, for example a
+reference with a citation template. Templates and file links without their closing
+braces or brackets are not recognized.
 
 Rules do change link targets, web addresses and quotations, so check the result
 with `--dry-run` first. A rule such as `USA` to `USA (country)` matches its own

@@ -18,7 +18,15 @@ const FIXES: [&str; 3] = [
 ];
 
 /// The engine hides these from rules.
-const HIDDEN: [&str; 4] = ["{{", "<!--", "[[file:", "[[image:"];
+const HIDDEN: [&str; 7] = [
+    "{{",
+    "<!--",
+    "[[file:",
+    "[[image:",
+    "<ref name",
+    "<nowiki>",
+    "<gallery>",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum RulesFileError {
@@ -57,7 +65,8 @@ struct FileRule {
 /// Builds an engine that applies the rules in the file, in their order, and then the
 /// general fixes that it names.
 pub fn parse(text: &str) -> Result<TransformEngine, RulesFileError> {
-    let file: RulesFile = toml::from_str(text)?;
+    // Pages have no carriage returns, but files from Windows do.
+    let file: RulesFile = toml::from_str(&text.replace("\r\n", "\n"))?;
     if file.rules.is_empty() && file.fixes.is_empty() {
         return Err(RulesFileError::Empty);
     }
@@ -102,7 +111,7 @@ fn check(rule: &FileRule) -> Result<(), String> {
     let find = rule.find.replace('\\', "").to_lowercase();
     if let Some(hidden) = HIDDEN.iter().find(|hidden| find.contains(**hidden)) {
         return Err(format!(
-            "\"find\" has \"{hidden}\", but rules do not see templates, comments and files"
+            "\"find\" has \"{hidden}\", but rules do not see such text"
         ));
     }
     if !rule.regex {
@@ -198,6 +207,12 @@ mod tests {
     }
 
     #[test]
+    fn test_windows_line_endings() {
+        let rules = "[[rules]]\r\nfind = '''a\r\nb'''\r\nreplace = 'c'\r\n";
+        assert_eq!(apply(rules, "a\nb").new_wikitext, "c");
+    }
+
+    #[test]
     fn test_rule_that_removes_a_template_is_not_applied() {
         let rules = "[[rules]]\nfind = '<ref>[^<]*</ref>'\nreplace = ''\nregex = true";
         let text = "a<ref>{{cite}}</ref>";
@@ -239,8 +254,8 @@ mod tests {
             (rule("x*", "b"), "matches empty text"),
             (rule(r"\b", "b"), "matches empty text"),
             (rule(r"x*\b", "b"), "matches empty text"),
-            (rule(r"\{\{teh", "b"), "do not see templates"),
-            (rule(r"\[\[File:a", "b"), "do not see templates"),
+            (rule(r"\{\{teh", "b"), "do not see such text"),
+            (rule(r"\[\[File:a", "b"), "do not see such text"),
             (rule("(a)", r"\1"), "backslash"),
             (
                 "[[rules]]\nfind = \"\\bteh\"\nreplace = 'the'".to_string(),
