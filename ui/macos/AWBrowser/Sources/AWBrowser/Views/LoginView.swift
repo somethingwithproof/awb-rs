@@ -5,7 +5,7 @@ import SwiftUI
 
 struct LoginView: View {
     @EnvironmentObject var sessionViewModel: SessionViewModel
-    @State private var wikiUrl = "https://en.wikipedia.org"
+    @State private var wikiUrl = "https://en.wikipedia.org/w/api.php"
     @State private var username = ""
     @State private var password = ""
     @State private var isLoading = false
@@ -27,10 +27,10 @@ struct LoginView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Wiki URL")
+                    Text("Wiki API address")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    TextField("https://en.wikipedia.org", text: $wikiUrl)
+                    TextField("https://en.wikipedia.org/w/api.php", text: $wikiUrl)
                         .textFieldStyle(.roundedBorder)
                 }
 
@@ -38,16 +38,16 @@ struct LoginView: View {
                     Text("Username")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    TextField("Wiki username", text: $username)
+                    TextField("Account@botname", text: $username)
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Password")
+                    Text("Bot password (from Special:BotPasswords)")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    SecureField("Password", text: $password)
+                    SecureField("Bot password", text: $password)
                         .textFieldStyle(.roundedBorder)
                 }
             }
@@ -97,7 +97,7 @@ struct LoginView: View {
                     password: password
                 )
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = (error as? FfiError)?.text ?? error.localizedDescription
             }
             isLoading = false
         }

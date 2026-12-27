@@ -10,6 +10,7 @@ class SessionViewModel: ObservableObject {
     @Published var wikiUrl = ""
     @Published var username = ""
     @Published var pageList: [String] = []
+    @Published var listError: String?
     @Published var processedPages: Set<String> = []
     @Published var savedCount = 0
 
@@ -44,20 +45,22 @@ class SessionViewModel: ObservableObject {
         isLoggedIn = false
         sessionHandle = nil
         pageList = []
+        listError = nil
         processedPages = []
         savedCount = 0
         wikiUrl = ""
         username = ""
     }
 
-    func fetchList(source: String, query: String) async {
+    func fetchList(source: ListSource, query: String) async {
         guard let handle = sessionHandle else { return }
+        listError = nil
 
         do {
-            let list = try AWBrowser.fetchList(handle: handle, source: source, query: query)
+            let list = try AWBrowser.fetchList(handle: handle, source: source.rawValue, query: query)
             self.pageList = list
         } catch {
-            print("Error fetching list: \(error)")
+            listError = (error as? FfiError)?.text ?? error.localizedDescription
         }
     }
 

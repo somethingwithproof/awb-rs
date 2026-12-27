@@ -49,7 +49,7 @@ struct PageListSidebar: View {
     @EnvironmentObject var sessionViewModel: SessionViewModel
     @Binding var selectedPage: String?
     @State private var searchQuery = ""
-    @State private var listSource = "Category"
+    @State private var listSource = ListSource.category
     @State private var isLoading = false
 
     var body: some View {
@@ -57,21 +57,27 @@ struct PageListSidebar: View {
             // Search/Filter controls
             VStack(spacing: 8) {
                 Picker("Source", selection: $listSource) {
-                    Text("Category").tag("Category")
-                    Text("Transclusions").tag("Transclusions")
-                    Text("Links").tag("Links")
-                    Text("User List").tag("UserList")
+                    ForEach(ListSource.allCases) { source in
+                        Text(source.label).tag(source)
+                    }
                 }
                 .pickerStyle(.segmented)
 
                 HStack {
-                    TextField("Search or query...", text: $searchQuery)
+                    TextField(listSource.prompt, text: $searchQuery)
                         .textFieldStyle(.roundedBorder)
 
                     Button("Load") {
                         loadList()
                     }
                     .disabled(searchQuery.isEmpty || isLoading)
+                }
+
+                if let error = sessionViewModel.listError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .textSelection(.enabled)
                 }
             }
             .padding()
