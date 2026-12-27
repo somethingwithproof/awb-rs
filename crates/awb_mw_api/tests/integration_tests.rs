@@ -452,3 +452,153 @@ async fn test_retry_on_server_error() {
     assert!(result.is_ok(), "Should succeed after retry");
     assert_eq!(result.unwrap(), "test_csrf_token+\\");
 }
+
+/// One retry keeps the backoff these tests sit through to a couple of seconds.
+fn single_retry_client(mock_url: &str) -> ReqwestMwClient {
+    let api_url = url::Url::parse(mock_url).expect("Invalid mock URL");
+    let policy = ThrottlePolicy {
+        min_edit_interval: Duration::from_millis(10),
+        maxlag: 5,
+        max_retries: 1,
+        backoff_base: Duration::from_millis(10),
+    };
+    ReqwestMwClient::new(api_url, policy).expect("Failed to create test client")
+}
+
+/// A maxlag error as MediaWiki sends it: status 200 with a Retry-After header.
+fn maxlag_response(retry_after: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("Retry-After", retry_after)
+        .set_body_json(serde_json::json!({
+            "error": {
+                "code": "maxlag",
+                "info": "Waiting for 10.64.48.35: 6.1 seconds lagged"
+            }
+        }))
+}
+
+/// Answer the first request with maxlag and the next one with `body`.
+async fn mount_lagged_once(server: &MockServer, verb: &str, body: serde_json::Value) {
+    Mock::given(method(verb))
+        .respond_with(maxlag_response("0"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method(verb))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn test_get_page_retries_maxlag() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"query": {"pages": {"1": {
+        "pageid": 1, "ns": 0, "title": "Test Page",
+        "revisions": [{"revid": 2, "timestamp": "2024-01-15T10:30:00Z"}]
+    }}}});
+    mount_lagged_once(&server, "GET", body).await;
+
+    let title = Title::new(Namespace(0), "Test Page");
+    let page = single_retry_client(&server.uri())
+        .get_page(&title)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(page.revision.0, 2);
+}
+
+#[tokio::test]
+async fn test_edit_page_retries_maxlag() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("meta", "tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query": {"tokens": {"csrftoken": "token+\\"}}
+        })))
+        .mount(&server)
+        .await;
+    let body = serde_json::json!({"edit": {"result": "Success", "newrevid": 3}});
+    mount_lagged_once(&server, "POST", body).await;
+
+    let edit = EditRequest {
+        title: Title::new(Namespace(0), "Test Page"),
+        text: "text".to_string(),
+        summary: "summary".to_string(),
+        minor: true,
+        bot: true,
+        base_timestamp: "2024-01-15T10:30:00Z".to_string(),
+        start_timestamp: "2024-01-15T10:31:00Z".to_string(),
+        section: None,
+    };
+    let response = single_retry_client(&server.uri())
+        .edit_page(&edit)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(response.new_revid, Some(3));
+}
+
+#[tokio::test]
+async fn test_list_category_members_retries_maxlag() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"query": {"categorymembers": [{"title": "A"}]}});
+    mount_lagged_once(&server, "GET", body).await;
+
+    let titles = single_retry_client(&server.uri())
+        .list_category_members("Stubs", 10)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(titles, ["A"]);
+}
+
+#[tokio::test]
+async fn test_search_pages_retries_maxlag() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"query": {"search": [{"title": "A"}]}});
+    mount_lagged_once(&server, "GET", body).await;
+
+    let titles = single_retry_client(&server.uri())
+        .search_pages("query", 10)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(titles, ["A"]);
+}
+
+#[tokio::test]
+async fn test_get_backlinks_retries_maxlag() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"query": {"backlinks": [{"title": "A"}]}});
+    mount_lagged_once(&server, "GET", body).await;
+
+    let titles = single_retry_client(&server.uri())
+        .get_backlinks("Target", 10)
+        .await
+        .expect("retried after maxlag");
+    assert_eq!(titles, ["A"]);
+}
+
+#[tokio::test]
+async fn test_maxlag_reports_retry_after_header_when_retries_run_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(maxlag_response("7"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let policy = ThrottlePolicy {
+        max_retries: 0,
+        ..ThrottlePolicy::default()
+    };
+    let api_url = url::Url::parse(&server.uri()).expect("Invalid mock URL");
+    let err = ReqwestMwClient::new(api_url, policy)
+        .expect("Failed to create test client")
+        .search_pages("query", 10)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MwApiError::MaxLag { retry_after: 7 }),
+        "{err}"
+    );
+}

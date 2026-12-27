@@ -29,7 +29,7 @@ awb-rs/
 
 ## Features
 
-- **Async client**: MediaWiki API access on the Tokio runtime, with Retry-After handling
+- **Async client**: MediaWiki API access on the Tokio runtime, with rate-limit and maxlag retries
 - **Page lists**: From a category, links to a page, a search, a file or a user's contributions
 - **Transformation engine**: Rules and general fixes, in the `awb_engine` library
 - **Bot runner**: Edit limits, dry-run and checkpoint files
@@ -203,7 +203,7 @@ The `awb-rs` command does not use it yet.
 ## Security Model
 
 - **Credential storage**: `login` and `o-auth setup` use the OS keyring
-- **API rate limiting**: Page reads and edits that are rate limited wait for the Retry-After time and are retried; `list` is not. A maxlag response is reported as an error, not retried
+- **API rate limiting**: Page reads and edits that hit a rate limit or a maxlag error wait at least the Retry-After time and are retried up to `max_retries` times. `list` does not retry
 - **OAuth support**: OAuth 1.0a setup command; OAuth 2.0 authorization is incomplete
 
 ## License
