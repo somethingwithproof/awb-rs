@@ -417,10 +417,14 @@ fn visible(line: &str) -> String {
 }
 
 /// Prints a line above the progress bar. `ProgressBar::println` prints nothing if the
-/// output is a file or a pipe. Like `println!`, it panics if nobody reads the output, so
-/// that no more edits are made.
+/// output is a file or a pipe. It panics if nobody reads the output, so that no
+/// more edits are made.
 fn print_above(pb: &ProgressBar, line: impl std::fmt::Display) {
-    pb.suspend(|| println!("{line}"));
+    pb.suspend(|| {
+        console::Term::stdout()
+            .write_line(&line.to_string())
+            .expect("the output can be written")
+    });
 }
 
 fn print_skipped(pb: &ProgressBar, title: &Title, reason: &str, cat: &Catalog) {
