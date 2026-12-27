@@ -231,10 +231,10 @@ impl MainWindow {
             .application_name("AWBrowser")
             .application_icon("text-editor-symbolic")
             .developer_name("AWB-RS Team")
-            .version("0.1.0")
+            .version(env!("CARGO_PKG_VERSION"))
             .license_type(gtk::License::MitX11)
-            .website("https://github.com/thomasvincent/awb-rs")
-            .issue_url("https://github.com/thomasvincent/awb-rs/issues")
+            .website("https://github.com/somethingwithproof/awb-rs")
+            .issue_url("https://github.com/somethingwithproof/awb-rs/issues")
             .comments(cat.gtk_about_comments)
             .build();
 

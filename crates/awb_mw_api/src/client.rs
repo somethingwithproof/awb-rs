@@ -12,6 +12,13 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing;
 
+/// How AWB-RS names itself to a wiki. The address lets operators find its developers.
+pub const USER_AGENT: &str = concat!(
+    "AWB-RS/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/somethingwithproof/awb-rs)"
+);
+
 pub struct EditRequest {
     pub title: Title,
     pub text: String,
@@ -172,7 +179,7 @@ impl ReqwestMwClient {
         let jar = Arc::new(reqwest::cookie::Jar::default());
         let http = reqwest::ClientBuilder::new()
             .cookie_provider(jar)
-            .user_agent("AWB-RS/0.1.0 (https://github.com/thomasvincent/awb-rs; awb-rs@users.noreply.github.com)")
+            .user_agent(USER_AGENT)
             .timeout(std::time::Duration::from_secs(30))
             // Logins and edits must only go to the configured wiki.
             .redirect(reqwest::redirect::Policy::none())

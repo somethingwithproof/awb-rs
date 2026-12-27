@@ -40,6 +40,8 @@ awb-rs/
 
 The CLI, bot reports, and GTK4 UI support 48 languages (including 6 RTL locales: `ar`, `ar-EG`, `ar-MA`, `fa`, `he`, and `ur`). Pass `--lang <LANG>` in the CLI, or set `AWB_LANG` / POSIX locale variables (`LC_ALL`/`LC_MESSAGES`/`LANG`) for both the CLI and GTK4 UI.
 
+The translated READMEs describe an older version. Follow the English one for commands.
+
 | Code | Language | README | Code | Language | README | Code | Language | README |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `en` | English | [README](README.md) | `pl` | Polski | [README](docs/i18n/pl/README.md) | `so-SO` | Soomaali | [README](docs/i18n/so-SO/README.md) |
@@ -63,8 +65,16 @@ The CLI, bot reports, and GTK4 UI support 48 languages (including 6 RTL locales:
 
 - **Rust**: Version 1.94 or higher (MSRV)
 - **Cargo**: Included with Rust installation
+- **On Linux**: A C compiler, `pkg-config` and the D-Bus headers (`libdbus-1-dev` on Debian and Ubuntu), for the keyring
 
 ## Installation
+
+This is a beta: the first version whose `run` and `bot` commands edit pages.
+
+```bash
+cargo install --locked --git https://github.com/somethingwithproof/awb-rs --tag v0.2.0-beta.1 awb_cli
+awb-rs --version
+```
 
 ### From Source
 
@@ -73,14 +83,19 @@ The CLI, bot reports, and GTK4 UI support 48 languages (including 6 RTL locales:
 git clone https://github.com/somethingwithproof/awb-rs.git
 cd awb-rs
 
-# Build all workspace crates
-cargo build --workspace --release
-
-# Install the binary
-cargo install --path crates/awb_cli
+# Build and install the awb-rs command
+cargo install --locked --path crates/awb_cli
 ```
 
 ## Development
+
+On Linux, `--workspace` includes the GTK app, which needs GTK 4, libadwaita and
+GtkSourceView 5. macOS and Windows do not need them.
+
+```bash
+# Debian and Ubuntu
+sudo apt-get install libglib2.0-dev libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libdbus-1-dev pkg-config
+```
 
 ### Build
 
@@ -136,24 +151,33 @@ and a short list. The following do not work yet:
 
 ### Authentication
 
-The password and secrets are asked for interactively.
+`run` and `bot` sign in with a bot password, not with the password of your account.
+Create one at `Special:BotPasswords` on your wiki, and allow it only to edit existing
+pages. It has its own name, such as `MyBot@awb`. Never enter the main password of the
+account: `login` saves what you type.
+
+The password and secrets are asked for interactively. The examples use
+test.wikipedia.org, a wiki for trying things out.
 
 ```bash
-awb-rs login --wiki https://en.wikipedia.org/w/api.php --username MyBot
+awb-rs login --wiki https://test.wikipedia.org/w/api.php --username MyBot@awb
 
 # OAuth 1.0a
-awb-rs o-auth setup --wiki https://en.wikipedia.org/w/api.php \
+awb-rs o-auth setup --wiki https://test.wikipedia.org/w/api.php \
   --consumer-key YOUR_KEY --access-token YOUR_TOKEN
 
 # OAuth 2.0; register http://localhost:8080/callback as the redirect URI
-awb-rs o-auth authorize --wiki https://en.wikipedia.org/w/api.php \
+awb-rs o-auth authorize --wiki https://test.wikipedia.org/w/api.php \
   --client-id YOUR_CLIENT_ID
 ```
 
 `authorize` prints a URL to open. Nothing listens on the redirect URI, so copy
 `code` and `state` from the address bar of the page you are sent to.
 
-`run` and `bot` use bot passwords only. `--profile` names a TOML file, and
+`login` needs a keyring service. macOS, Windows and most Linux desktops have one. On a
+Linux server, start one first, such as `gnome-keyring` in a D-Bus session.
+
+`--profile` of `run` and `bot` names a TOML file, and
 `--auth-profile` (default `default`) picks the entry in it. Use the same name
 as `login --profile`, which is the name the password is saved under. `--wiki`
 must match the entry's `api_url`, and the wiki and username must be the ones you
@@ -174,7 +198,7 @@ log_level = "info"
 [profiles.default]
 id = "default"
 name = "My bot"
-api_url = "https://en.wikipedia.org/w/api.php"
+api_url = "https://test.wikipedia.org/w/api.php"
 default_namespaces = []
 auth_method = { type = "BotPassword", username = "MyBot@awb" }
 throttle_policy = { min_edit_interval = 12, maxlag = 5, max_retries = 3, backoff_base = 2 }
@@ -250,20 +274,20 @@ Get the permission that your wiki requires for automated edits first. These
 commands do not check it.
 
 ```bash
-awb-rs run --wiki https://en.wikipedia.org/w/api.php --profile bot.toml \
+awb-rs run --wiki https://test.wikipedia.org/w/api.php --profile bot.toml \
   --pages pages.txt --rules rules.toml --dry-run
 ```
 
 ### Listing pages
 
 ```bash
-awb-rs list --wiki https://en.wikipedia.org/w/api.php \
+awb-rs list --wiki https://test.wikipedia.org/w/api.php \
   --source category --query "Category:Stubs"
 
-awb-rs list --wiki https://en.wikipedia.org/w/api.php \
+awb-rs list --wiki https://test.wikipedia.org/w/api.php \
   --source search --query "hastemplate:cleanup"
 
-awb-rs list --wiki https://en.wikipedia.org/w/api.php \
+awb-rs list --wiki https://test.wikipedia.org/w/api.php \
   --source file --query pages.txt
 ```
 

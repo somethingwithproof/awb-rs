@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
 use awb_domain::types::Title;
+use awb_mw_api::client::USER_AGENT;
 use awb_mw_api::list_endpoints::{fetch_all_pages, fetch_user_contributions, fetch_watchlist};
 use console::style;
 use std::path::Path;
@@ -69,16 +70,20 @@ pub async fn run(
     Ok(())
 }
 
+fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?)
+}
+
 async fn fetch_category_members(
     api_url: &Url,
     category: &str,
     limit: usize,
     cat: &Catalog,
 ) -> Result<Vec<Title>> {
-    let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = http_client()?;
     let category_title = if category.starts_with("Category:") {
         category.to_string()
     } else {
@@ -115,10 +120,7 @@ async fn fetch_what_links_here(
     limit: usize,
     cat: &Catalog,
 ) -> Result<Vec<Title>> {
-    let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = http_client()?;
     let base_params = [
         ("action", "query"),
         ("list", "backlinks"),
@@ -143,10 +145,7 @@ async fn fetch_search_results(
     limit: usize,
     cat: &Catalog,
 ) -> Result<Vec<Title>> {
-    let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = http_client()?;
     let base_params = [
         ("action", "query"),
         ("list", "search"),
@@ -215,10 +214,7 @@ async fn fetch_from_file(file_path: &Path, cat: &Catalog) -> Result<Vec<Title>> 
 }
 
 async fn fetch_watchlist_pages(api_url: &Url, limit: usize, cat: &Catalog) -> Result<Vec<Title>> {
-    let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = http_client()?;
 
     let titles = fetch_watchlist(&client, api_url, limit as u32)
         .await
@@ -233,10 +229,7 @@ async fn fetch_user_contribs(
     limit: usize,
     cat: &Catalog,
 ) -> Result<Vec<Title>> {
-    let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = http_client()?;
 
     let titles = fetch_user_contributions(&client, api_url, username, limit as u32)
         .await
@@ -249,6 +242,8 @@ async fn fetch_user_contribs(
 mod tests {
     use super::*;
     use crate::commands::test_support::TestTempDir;
+    use wiremock::matchers::{header, method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn test_list_run_from_file_valid_and_limited() {
@@ -285,6 +280,44 @@ mod tests {
         assert_eq!(titles.len(), 4);
         assert_eq!(titles[0].display, "Alpha");
         assert_eq!(titles[1].display, "Beta");
+    }
+
+    #[tokio::test]
+    async fn test_wiki_sources_send_their_query_and_user_agent() {
+        for (source, list, parameter, value) in [
+            (
+                ListSource::Category,
+                "categorymembers",
+                "cmtitle",
+                "Category:Example",
+            ),
+            (ListSource::WhatLinksHere, "backlinks", "bltitle", "Example"),
+            (ListSource::Search, "search", "srsearch", "Example"),
+            (
+                ListSource::UserContribs,
+                "usercontribs",
+                "ucuser",
+                "Example",
+            ),
+            (ListSource::Watchlist, "watchlistraw", "wrlimit", "10"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(header("user-agent", USER_AGENT))
+                .and(query_param("list", list))
+                .and(query_param(parameter, value))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "query": { list: [{ "ns": 0, "title": "Alpha" }] }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let wiki = Url::parse(&server.uri()).unwrap();
+
+            run(wiki, source, "Example".into(), 10, Locale::En)
+                .await
+                .unwrap_or_else(|e| panic!("{list}: {e:#}"));
+        }
     }
 
     #[tokio::test]
