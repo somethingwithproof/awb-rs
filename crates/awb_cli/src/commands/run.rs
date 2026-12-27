@@ -294,7 +294,7 @@ async fn run_workflow<C: MediaWikiClient>(
                 Err(e) => {
                     if e.is_edit_outcome_unknown() {
                         unconfirmed_count += 1;
-                    } else {
+                    } else if !e.is_page_failure() {
                         refusals_in_a_row += 1;
                     }
                     pb.println(format!(
@@ -343,7 +343,12 @@ async fn is_current<C: MediaWikiClient>(
     title: &Title,
     page: &PageContent,
 ) -> Result<bool> {
-    Ok(client.get_page(title).await?.revision == page.revision)
+    match client.get_page(title).await {
+        Ok(current) => Ok(current.revision == page.revision),
+        Err(e) if e.is_server_delay() => Err(e.into()),
+        // It was deleted, for example.
+        Err(_) => Ok(false),
+    }
 }
 
 fn print_skipped(pb: &ProgressBar, title: &Title, reason: &str, cat: &Catalog) {
@@ -415,6 +420,8 @@ mod tests {
         let mut page = client.get_page(&title).await.unwrap();
         assert!(is_current(&client, &title, &page).await.unwrap());
         page.revision.0 -= 1;
+        assert!(!is_current(&client, &title, &page).await.unwrap());
+        client.pages.clear();
         assert!(!is_current(&client, &title, &page).await.unwrap());
     }
 

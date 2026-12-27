@@ -66,6 +66,12 @@ impl MwApiError {
             if code == "assertuserfailed" || code == "readonly" || code.contains("blocked"))
     }
 
+    /// The wiki refuses to edit this page, which says nothing about other pages.
+    pub fn is_page_failure(&self) -> bool {
+        matches!(self, Self::ApiError { code, .. }
+            if matches!(code.as_str(), "protectedpage" | "cascadeprotected" | "missingtitle"))
+    }
+
     /// The wiki may have saved the edit although this error came back.
     pub fn is_edit_outcome_unknown(&self) -> bool {
         match self {

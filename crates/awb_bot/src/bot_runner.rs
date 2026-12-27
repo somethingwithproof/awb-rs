@@ -62,7 +62,7 @@ pub enum BotError {
 const MESSAGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Refusals in a row after which the run stops, as the reason is then hardly the page.
-const MAX_REFUSALS: u32 = 3;
+const MAX_REFUSALS: usize = 3;
 
 /// Bot runner for fully autonomous editing
 pub struct BotRunner<C: MediaWikiClient> {
@@ -73,7 +73,8 @@ pub struct BotRunner<C: MediaWikiClient> {
     checkpoint: Checkpoint,
     report: BotReport,
     start_instant: Instant,
-    refusals_in_a_row: u32,
+    /// Pages whose edits were refused since the last saved edit.
+    refused: Vec<String>,
     unconfirmed_edits: usize,
     secrets: Vec<String>,
 }
@@ -90,7 +91,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
             checkpoint: Checkpoint::new(),
             report: BotReport::new(start_time),
             start_instant: Instant::now(),
-            refusals_in_a_row: 0,
+            refused: Vec::new(),
             unconfirmed_edits: 0,
             secrets: Vec::new(),
         }
@@ -135,7 +136,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
             checkpoint,
             report: BotReport::new(start_time),
             start_instant: Instant::now(),
-            refusals_in_a_row: 0,
+            refused: Vec::new(),
             unconfirmed_edits: 0,
             secrets: Vec::new(),
         }
@@ -218,7 +219,10 @@ impl<C: MediaWikiClient> BotRunner<C> {
             match self.process_page_instrumented(page_title, page_span).await {
                 Ok(result) => {
                     if result.action == PageAction::Edited {
-                        self.refusals_in_a_row = 0;
+                        // Edits work, so the refused pages were the reason.
+                        for page in self.refused.drain(..) {
+                            self.checkpoint.record_page(page, false, false, true);
+                        }
                     }
                     self.report.record_page(result.clone());
                     let (edited, skipped, errored) = match result.action {
@@ -250,7 +254,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
                     self.report.record_page(result);
                     match e {
                         // A resumed run tries these pages again.
-                        BotError::EditRefused(_) => self.refusals_in_a_row += 1,
+                        BotError::EditRefused(_) => self.refused.push(page_title.clone()),
                         BotError::EditUnconfirmed(_) => self.unconfirmed_edits += 1,
                         _ => self
                             .checkpoint
@@ -490,7 +494,9 @@ impl<C: MediaWikiClient> BotRunner<C> {
                 }
                 Err(e) => {
                     let unknown = e.is_edit_outcome_unknown();
+                    let page_failure = e.is_page_failure();
                     return Err(match self.api_error(e) {
+                        BotError::ApiError(m) if page_failure => BotError::ApiError(m),
                         BotError::ApiError(m) if unknown => BotError::EditUnconfirmed(m),
                         BotError::ApiError(m) => BotError::EditRefused(m),
                         stop => stop,
@@ -532,7 +538,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
             return Ok(Some(format!("Maximum edits reached: {}", max)));
         }
 
-        if self.refusals_in_a_row >= MAX_REFUSALS {
+        if self.refused.len() >= MAX_REFUSALS {
             return Ok(Some(format!(
                 "The wiki refused {MAX_REFUSALS} edits in a row"
             )));
@@ -587,6 +593,8 @@ mod tests {
         asks_for_long_delay: bool,
         has_messages: bool,
         edit_error: Option<&'static str>,
+        /// Only these pages have the error, if any are given.
+        error_pages: Vec<&'static str>,
         /// The first edit conflicts, and the page has this text afterwards.
         conflict_text: Option<&'static str>,
         requested: std::sync::Mutex<Vec<String>>,
@@ -599,6 +607,7 @@ mod tests {
                 asks_for_long_delay: false,
                 has_messages: false,
                 edit_error: None,
+                error_pages: Vec::new(),
                 conflict_text: None,
                 requested: std::sync::Mutex::default(),
             }
@@ -686,10 +695,14 @@ mod tests {
                 .push(format!("edit {}", edit.title.display));
             assert_eq!(edit.base_revision, RevisionId(100));
             assert_eq!(edit.start_timestamp.len(), "2026-01-01T00:00:00Z".len());
-            if self.edit_error == Some("timeout") {
+            let edit_error = self.edit_error.filter(|_| {
+                self.error_pages.is_empty()
+                    || self.error_pages.contains(&edit.title.display.as_str())
+            });
+            if edit_error == Some("timeout") {
                 return Err(MwApiError::Timeout(Duration::from_secs(30)));
             }
-            if let Some(code) = self.edit_error {
+            if let Some(code) = edit_error {
                 return Err(MwApiError::ApiError {
                     code: code.to_string(),
                     info: String::new(),
@@ -884,7 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bot_runner_limits_failed_edits() {
-        for (error, max_edits, tried) in [("protectedpage", 25, 3), ("timeout", 2, 2)] {
+        for (error, max_edits, tried) in [("hookaborted", 25, 3), ("timeout", 2, 2)] {
             let mut client = MockClient::new();
             client.edit_error = Some(error);
             let pages = ["A", "B", "C", "D", "E"];
@@ -898,6 +911,40 @@ mod tests {
             let edits = requested.iter().filter(|r| r.starts_with("edit")).count();
             assert_eq!(edits, tried, "{error}");
             assert!(!report.unwrap().completed);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_resumes_past_refused_pages() {
+        let pages: Vec<String> = (0..10).map(|n| format!("Q{n}")).collect();
+        for (error, error_pages) in [
+            ("protectedpage", vec!["Q1", "Q3", "Q5"]),
+            ("protectedpage", vec!["Q0", "Q1", "Q2", "Q3"]),
+            ("hookaborted", vec!["Q1", "Q3", "Q5"]),
+        ] {
+            let mut checkpoint = Checkpoint::new();
+            let mut edited = 0;
+            for _ in 0..4 {
+                let mut client = MockClient::new();
+                client.edit_error = Some(error);
+                client.error_pages = error_pages.clone();
+                for page in pages.iter().filter(|p| !checkpoint.is_completed(p)) {
+                    client.add_page(page, "old");
+                }
+                let mut rules = RuleSet::new();
+                rules.add(awb_domain::rules::Rule::new_plain("old", "new", true));
+                let engine = TransformEngine::new(&rules, FixRegistry::new(), HashSet::new())
+                    .expect("engine");
+                let config = BotConfig::default()
+                    .with_edit_delay(Duration::ZERO)
+                    .with_max_edits(3);
+                let mut runner =
+                    BotRunner::with_checkpoint(config, client, engine, pages.clone(), checkpoint);
+                edited += runner.run().await.unwrap().pages_edited;
+                checkpoint = runner.checkpoint;
+            }
+            assert_eq!(edited, 10 - error_pages.len(), "{error} {error_pages:?}");
+            assert!(pages.iter().all(|page| checkpoint.is_completed(page)));
         }
     }
 

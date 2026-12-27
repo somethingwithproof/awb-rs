@@ -59,6 +59,19 @@ fn normalize_name(name: &str) -> String {
 /// Returns `Denied` if any exclusion template blocks this bot.
 /// Fails closed on ambiguous or unparseable templates.
 pub fn check_bot_allowed(wikitext: &str, bot_name: &str) -> BotPolicyResult {
+    // The wiki drops comments, which can stand inside a template.
+    static COMMENT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let comment_re =
+        COMMENT_RE.get_or_init(|| regex::Regex::new(r"(?s)<!--.*?-->").expect("known-valid regex"));
+    let without_comments = comment_re.replace_all(wikitext, "");
+
+    match check_text(wikitext, bot_name) {
+        BotPolicyResult::Allowed => check_text(&without_comments, bot_name),
+        denied => denied,
+    }
+}
+
+fn check_text(wikitext: &str, bot_name: &str) -> BotPolicyResult {
     // Quick check: if no braces present at all, allow
     if !wikitext.contains("{{") {
         return BotPolicyResult::Allowed;
@@ -293,6 +306,9 @@ mod tests {
     fn test_other_ways_to_exclude_a_bot() {
         for text in [
             "{{nobots|reason=x}}",
+            "{{nobots<!-- x -->}}",
+            "{{bots|deny=Élan bot<!-- reason -->}}",
+            "<!-- {{nobots}} -->",
             "{{Template:nobots}}",
             "{{Template:bots|deny=all}}",
             "{{bots|deny=Élan_bot}}",

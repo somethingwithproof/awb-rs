@@ -330,7 +330,7 @@ pub(crate) mod test_support {
             self.edits.fetch_add(1, Ordering::Relaxed);
             if self.fail_edit {
                 return Err(MwApiError::ApiError {
-                    code: "protectedpage".to_string(),
+                    code: "hookaborted".to_string(),
                     info: "cannot edit".to_string(),
                 });
             }
