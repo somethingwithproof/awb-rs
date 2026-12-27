@@ -18,13 +18,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-beta.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/thomasvincent/awb-rs"
+repository = "https://github.com/somethingwithproof/awb-rs"
 rust-version = "1.94"
 authors = ["Thomas Vincent"]
-homepage = "https://github.com/thomasvincent/awb-rs"
+homepage = "https://github.com/somethingwithproof/awb-rs"
 documentation = "https://docs.rs/awb_domain"
 readme = "README.md"
 description = "A modern, high-performance AutoWikiBrowser (AWB) rewrite in Rust"

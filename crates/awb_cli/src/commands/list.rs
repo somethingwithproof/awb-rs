@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
 use awb_domain::types::Title;
+use awb_mw_api::client::USER_AGENT;
 use awb_mw_api::list_endpoints::{fetch_all_pages, fetch_user_contributions, fetch_watchlist};
 use console::style;
 use std::path::Path;
@@ -76,7 +77,7 @@ async fn fetch_category_members(
     cat: &Catalog,
 ) -> Result<Vec<Title>> {
     let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
+        .user_agent(USER_AGENT)
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let category_title = if category.starts_with("Category:") {
@@ -116,7 +117,7 @@ async fn fetch_what_links_here(
     cat: &Catalog,
 ) -> Result<Vec<Title>> {
     let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
+        .user_agent(USER_AGENT)
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let base_params = [
@@ -144,7 +145,7 @@ async fn fetch_search_results(
     cat: &Catalog,
 ) -> Result<Vec<Title>> {
     let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
+        .user_agent(USER_AGENT)
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let base_params = [
@@ -216,7 +217,7 @@ async fn fetch_from_file(file_path: &Path, cat: &Catalog) -> Result<Vec<Title>> 
 
 async fn fetch_watchlist_pages(api_url: &Url, limit: usize, cat: &Catalog) -> Result<Vec<Title>> {
     let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
+        .user_agent(USER_AGENT)
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
 
@@ -234,7 +235,7 @@ async fn fetch_user_contribs(
     cat: &Catalog,
 ) -> Result<Vec<Title>> {
     let client = reqwest::Client::builder()
-        .user_agent("AWB-RS/0.1.0")
+        .user_agent(USER_AGENT)
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
 

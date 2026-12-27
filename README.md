@@ -63,8 +63,16 @@ The CLI, bot reports, and GTK4 UI support 48 languages (including 6 RTL locales:
 
 - **Rust**: Version 1.94 or higher (MSRV)
 - **Cargo**: Included with Rust installation
+- **On Linux**: A C compiler, `pkg-config` and the D-Bus headers (`libdbus-1-dev` on Debian and Ubuntu), for the keyring
 
 ## Installation
+
+This is a beta: the first version whose `run` and `bot` commands edit pages.
+
+```bash
+cargo install --locked --git https://github.com/somethingwithproof/awb-rs --tag v0.2.0-beta.1 awb_cli
+awb-rs --version
+```
 
 ### From Source
 

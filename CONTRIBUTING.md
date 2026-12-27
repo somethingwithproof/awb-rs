@@ -18,7 +18,7 @@ Be respectful, constructive, and collaborative. We aim to maintain a welcoming e
 
 2. **Clone the repository**:
    ```bash
-   git clone https://github.com/thomasvincent/awb-rs.git
+   git clone https://github.com/somethingwithproof/awb-rs.git
    cd awb-rs
    ```
 
@@ -242,12 +242,15 @@ cargo test -p awb-integration
 
 (For maintainers only)
 
-1. Update version in all `Cargo.toml` files
-2. Update CHANGELOG.md
-3. Run `cargo test --workspace`
-4. Tag release: `git tag v0.2.0`
-5. Push: `git push --tags`
-6. CI will publish to crates.io
+1. In a pull request, set the version in `Cargo.toml`, in
+   `ui/windows/AWBrowser/AWBrowser.csproj` and in the install command of the README.
+   Run `cargo update --workspace` to update `Cargo.lock`.
+2. Merge it, and wait until every check on `main` passes.
+3. Create the release from that commit, with `--prerelease` for a beta:
+   `gh release create v0.2.0 --target COMMIT --title v0.2.0 --notes-file notes.md`
+4. Run the install command of the README and check `awb-rs --version`.
+
+Releases contain source code only. Nothing is published to crates.io.
 
 ## Getting Help
 
