@@ -293,7 +293,7 @@ awb-rs list --wiki https://test.wikipedia.org/w/api.php \
 
 `--source` is one of `category`, `what-links-here`, `search`, `file` or
 `user-contribs`; `watchlist` is also accepted but fails (see above). `--limit` defaults to 100;
-0 reads the whole list.
+0 reads the whole list. A search on Wikipedia ends at 10,000 pages.
 
 Run `awb-rs <command> --help` for every option.
 

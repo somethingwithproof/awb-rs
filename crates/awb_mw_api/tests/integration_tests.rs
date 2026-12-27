@@ -611,6 +611,31 @@ async fn test_search_list_continues_and_stops_at_the_limit() {
 }
 
 #[tokio::test]
+async fn test_list_stops_when_the_wiki_repeats_a_position() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query": {"search": [{"ns": 0, "title": "Page"}]},
+            "continue": {"sroffset": 1, "continue": "-||"}
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let error = awb_mw_api::list_endpoints::fetch_all_pages(
+        &reqwest::Client::new(),
+        &url::Url::parse(&server.uri()).unwrap(),
+        &[("action", "query"), ("list", "search")],
+        "search",
+        "sroffset",
+        0,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("twice"), "{error}");
+}
+
+#[tokio::test]
 async fn test_retry_on_server_error() {
     let mock_server = MockServer::start().await;
 

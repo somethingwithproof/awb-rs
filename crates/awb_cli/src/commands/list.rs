@@ -48,8 +48,7 @@ pub async fn run(
     );
     println!();
 
-    let shown = if limit == 0 { titles.len() } else { limit };
-    for (i, title) in titles.iter().enumerate().take(shown) {
+    for (i, title) in shown(&titles, limit).iter().enumerate() {
         println!("  {}. {}", style(i + 1).dim(), title.display);
     }
 
@@ -69,6 +68,14 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+/// The titles to print; a limit of 0 means all of them.
+fn shown(titles: &[Title], limit: usize) -> &[Title] {
+    match limit {
+        0 => titles,
+        _ => &titles[..limit.min(titles.len())],
+    }
 }
 
 fn http_client() -> Result<reqwest::Client> {
@@ -276,6 +283,9 @@ mod tests {
             .expect("fetch_from_file returns parsed titles");
         assert_eq!(titles.len(), 4);
         assert_eq!(titles[0].display, "Alpha");
+        for (limit, count) in [(0, 4), (1, 1), (4, 4), (9, 4)] {
+            assert_eq!(shown(&titles, limit).len(), count, "limit {limit}");
+        }
         assert_eq!(titles[1].display, "Beta");
     }
 

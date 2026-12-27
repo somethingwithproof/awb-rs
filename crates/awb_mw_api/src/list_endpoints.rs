@@ -85,6 +85,12 @@ pub async fn fetch_all_pages(
         }
 
         match get_continue_token(&resp, continue_key) {
+            Some(token) if continue_token.as_ref() == Some(&token) => {
+                return Err(MwApiError::ApiError {
+                    code: "repeated-continue".to_string(),
+                    info: format!("The wiki sent the position {token} twice"),
+                });
+            }
             Some(token) => continue_token = Some(token),
             None => break,
         }
