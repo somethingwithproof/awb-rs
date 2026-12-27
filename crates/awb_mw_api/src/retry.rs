@@ -38,18 +38,22 @@ impl RetryPolicy {
         loop {
             match op().await {
                 Ok(val) => return Ok(val),
-                Err(e) if e.is_retryable() && attempt < self.max_retries => {
+                Err(e) => {
                     // Honor server-requested retry_after for MaxLag and RateLimited
                     let server_secs = match &e {
                         MwApiError::MaxLag { retry_after } => *retry_after,
                         MwApiError::RateLimited { retry_after } => *retry_after,
                         _ => 0,
                     };
+                    // Checked even with no retries left, so that callers stop too.
                     if server_secs > MAX_SERVER_DELAY_SECS {
                         return Err(MwApiError::RetryAfterTooLong {
                             cause: Box::new(e),
                             limit: MAX_SERVER_DELAY_SECS,
                         });
+                    }
+                    if !e.is_retryable() || attempt >= self.max_retries {
+                        return Err(e);
                     }
 
                     let internal_secs = self.base_delay.as_secs_f64() * 2f64.powi(attempt as i32);
@@ -65,7 +69,6 @@ impl RetryPolicy {
                     sleep(delay).await;
                     attempt += 1;
                 }
-                Err(e) => return Err(e),
             }
         }
     }
@@ -394,6 +397,18 @@ mod tests {
             assert_eq!(calls, 1);
             assert_eq!(slept, Duration::ZERO);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_server_delay_over_limit_is_an_error_without_retries_left() {
+        let policy = RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        };
+        let result: Result<(), _> = policy
+            .execute(|| async { Err(MwApiError::RateLimited { retry_after: 3600 }) })
+            .await;
+        assert!(matches!(result, Err(MwApiError::RetryAfterTooLong { .. })));
     }
 
     #[tokio::test(start_paused = true)]
