@@ -5,7 +5,7 @@
 
 use crate::general_fixes::FixRegistry;
 use crate::transform::TransformEngine;
-use awb_domain::rules::{Rule, RuleSet};
+use awb_domain::rules::{Rule, RuleKind, RuleSet};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -76,15 +76,15 @@ pub fn parse(text: &str) -> Result<TransformEngine, RulesFileError> {
 
     let mut rules = RuleSet::new();
     for (index, rule) in file.rules.into_iter().enumerate() {
-        check(&rule).map_err(|problem| RulesFileError::Rule {
-            number: index + 1,
-            problem,
-        })?;
         let mut new = if rule.regex {
             Rule::new_regex(rule.find, rule.replace, rule.ignore_case)
         } else {
             Rule::new_plain(rule.find, rule.replace, !rule.ignore_case)
         };
+        check(&new.kind).map_err(|problem| RulesFileError::Rule {
+            number: index + 1,
+            problem,
+        })?;
         new.comment_fragment = rule.comment;
         rules.add(new);
     }
@@ -99,38 +99,46 @@ pub fn parse(text: &str) -> Result<TransformEngine, RulesFileError> {
 }
 
 /// Refuses rules that are valid but would damage pages or never match.
-fn check(rule: &FileRule) -> Result<(), String> {
-    if rule.find.is_empty() {
+pub fn check(kind: &RuleKind) -> Result<(), String> {
+    let (find, replace, is_regex) = match kind {
+        RuleKind::Plain { find, replace, .. } => (find, replace, false),
+        RuleKind::Regex {
+            pattern,
+            replacement,
+            ..
+        } => (pattern, replacement, true),
+    };
+    if find.is_empty() {
         return Err("\"find\" is empty".to_string());
     }
     let is_control = |c: char| c.is_control() && c != '\n' && c != '\t';
-    if rule.find.contains(is_control) || rule.replace.contains(is_control) {
+    if find.contains(is_control) || replace.contains(is_control) {
         // TOML reads "\b" as a backspace.
         return Err("it has a control character. Put patterns in single quotes".to_string());
     }
-    let find = rule.find.replace('\\', "").to_lowercase();
-    if let Some(hidden) = HIDDEN.iter().find(|hidden| find.contains(**hidden)) {
+    let visible = find.replace('\\', "").to_lowercase();
+    if let Some(hidden) = HIDDEN.iter().find(|hidden| visible.contains(**hidden)) {
         return Err(format!(
             "\"find\" has \"{hidden}\", but rules do not see such text"
         ));
     }
-    if !rule.regex {
+    if !is_regex {
         return Ok(());
     }
-    let regex = regex::Regex::new(&rule.find).map_err(|e| e.to_string())?;
-    let parsed = regex_syntax::parse(&rule.find).map_err(|e| e.to_string())?;
+    let regex = regex::Regex::new(find).map_err(|e| e.to_string())?;
+    let parsed = regex_syntax::parse(find).map_err(|e| e.to_string())?;
     if parsed.properties().minimum_len().unwrap_or(0) == 0 {
         return Err("\"find\" also matches empty text, so it would match everywhere".to_string());
     }
     let backslash = regex::Regex::new(r"\\[0-9]").expect("valid regex");
-    if backslash.is_match(&rule.replace) {
+    if backslash.is_match(replace) {
         return Err(
             "\"replace\" has a backslash before a number. Write $1 for a group".to_string(),
         );
     }
     // An unknown group is replaced with nothing: "$1st" is the group "1st".
     let group = regex::Regex::new(r"\$(?:\$|\{([^}]*)\}|([0-9A-Za-z_]+))").expect("valid regex");
-    for found in group.captures_iter(&rule.replace) {
+    for found in group.captures_iter(replace) {
         let Some(name) = found.get(1).or_else(|| found.get(2)) else {
             continue; // "$$" is a dollar sign.
         };

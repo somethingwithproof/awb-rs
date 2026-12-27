@@ -27,14 +27,14 @@ swift build
 
 ## Features
 
-- ✅ MediaWiki login with username/password
-- ✅ Page list loading (Category, Transclusions, Links)
+- ✅ MediaWiki login with a bot password
+- ✅ Page list loading (category members, search results, pages that link to a page), up to 500 pages
 - ✅ Page editor with original/modified split view
-- ✅ Rule application via FFI
+- ✅ Find-and-replace rules, applied to the text in the editor
 - ✅ Edit summary customization
 - ✅ Save functionality
 - 🚧 Diff HTML rendering
-- 🚧 Rule editor persistence
+- 🚧 Keeping rules after the app closes
 - 🚧 Batch processing
 
 ## Architecture
@@ -49,6 +49,8 @@ AWBrowser/
 │       ├── AwbFfi.swift   # UniFFI-generated bindings
 │       ├── App.swift      # Main app entry
 │       ├── Models/
+│       │   ├── FfiErrorText.swift
+│       │   ├── ListSource.swift
 │       │   └── PageModel.swift
 │       ├── ViewModels/
 │       │   └── SessionViewModel.swift
@@ -67,9 +69,9 @@ The app uses UniFFI-generated Swift bindings to call Rust code:
 ```swift
 // Create session
 let handle = try createSession(
-    wikiUrl: "https://en.wikipedia.org",
-    username: "BotName",
-    password: "password"
+    wikiUrl: "https://en.wikipedia.org/w/api.php",
+    username: "Account@botname",
+    password: botPassword
 )
 
 // Login

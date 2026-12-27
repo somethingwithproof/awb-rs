@@ -37,10 +37,11 @@ struct MainView: View {
                 Button(action: { sessionViewModel.logout() }) {
                     Label("Logout", systemImage: "rectangle.portrait.and.arrow.right")
                 }
+                .disabled(sessionViewModel.savesRunning > 0)
             }
         }
         .sheet(isPresented: $showRuleEditor) {
-            RuleEditorView()
+            RuleEditorView(rules: $sessionViewModel.rules)
         }
     }
 }
@@ -49,7 +50,7 @@ struct PageListSidebar: View {
     @EnvironmentObject var sessionViewModel: SessionViewModel
     @Binding var selectedPage: String?
     @State private var searchQuery = ""
-    @State private var listSource = "Category"
+    @State private var listSource = ListSource.category
     @State private var isLoading = false
 
     var body: some View {
@@ -57,21 +58,31 @@ struct PageListSidebar: View {
             // Search/Filter controls
             VStack(spacing: 8) {
                 Picker("Source", selection: $listSource) {
-                    Text("Category").tag("Category")
-                    Text("Transclusions").tag("Transclusions")
-                    Text("Links").tag("Links")
-                    Text("User List").tag("UserList")
+                    ForEach(ListSource.allCases) { source in
+                        Text(source.label).tag(source)
+                    }
                 }
                 .pickerStyle(.segmented)
 
                 HStack {
-                    TextField("Search or query...", text: $searchQuery)
+                    TextField(listSource.prompt, text: $searchQuery)
                         .textFieldStyle(.roundedBorder)
 
                     Button("Load") {
                         loadList()
                     }
                     .disabled(searchQuery.isEmpty || isLoading)
+                }
+
+                if let error = sessionViewModel.listError {
+                    Text(sessionViewModel.pageList.isEmpty ? error : "\(error)\nThe previous list is still shown.")
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .textSelection(.enabled)
+                } else if sessionViewModel.listIsEmpty {
+                    Text("No pages found")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
             .padding()

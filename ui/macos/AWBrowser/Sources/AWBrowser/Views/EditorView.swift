@@ -4,6 +4,8 @@
 import SwiftUI
 
 struct EditorView: View {
+    private static let defaultSummary = "AWB-RS automated edit"
+
     let pageTitle: String
     @EnvironmentObject var sessionViewModel: SessionViewModel
     /// The page whose text is shown, or nil while there is none.
@@ -11,9 +13,13 @@ struct EditorView: View {
     @State private var errorMessage: String?
     @State private var originalText = ""
     @State private var modifiedText = ""
-    @State private var editSummary = "AWB-RS automated edit"
+    @State private var editSummary = EditorView.defaultSummary
+    /// The summary that the rules wrote. It describes this text only.
+    @State private var ruleSummary: String?
     @State private var isLoading = false
     @State private var reloadCount = 0
+    /// The number of the newest request.
+    @State private var request = 0
     @State private var diffHtml = ""
 
     var body: some View {
@@ -72,6 +78,8 @@ struct EditorView: View {
                                 .font(.system(.body, design: .monospaced))
                         }
                     }
+                    // A reply from the wiki replaces this text.
+                    .disabled(isLoading)
                 }
             }
 
@@ -90,12 +98,12 @@ struct EditorView: View {
                     Button("Skip") {
                         skipPage()
                     }
-                    .keyboardShortcut("s", modifiers: .command)
 
                     Button("Revert") {
                         modifiedText = originalText
+                        resetRuleSummary()
                     }
-                    .disabled(modifiedText == originalText)
+                    .disabled(isLoading || modifiedText == originalText)
 
                     Spacer()
 
@@ -113,14 +121,14 @@ struct EditorView: View {
                     Button("Apply Rules") {
                         applyRules()
                     }
-                    .disabled(originalText.isEmpty)
+                    .disabled(originalText.isEmpty || isLoading || RuleSet(sessionViewModel.rules).rules.isEmpty)
 
                     Button("Save") {
                         savePage()
                     }
                     .buttonStyle(.borderedProminent)
                     // Without the old text, a save would replace the whole page.
-                    .disabled(originalText.isEmpty || isLoading || modifiedText == originalText || editSummary.isEmpty)
+                    .disabled(originalText.isEmpty || isLoading || modifiedText.isEmpty || modifiedText == originalText || editSummary.isEmpty)
                     .keyboardShortcut(.return, modifiers: .command)
                 }
             }
@@ -140,43 +148,64 @@ struct EditorView: View {
         }
     }
 
+    /// Starts a request. The replies to older ones may no longer change the editor.
+    private func beginRequest() -> Int {
+        request += 1
+        isLoading = true
+        return request
+    }
+
     private func loadPage() async {
         guard !Task.isCancelled else { return }
-        isLoading = true
+        let current = beginRequest()
         // The text of the last page must not be saved under this title.
         page = nil
         originalText = ""
         modifiedText = ""
         diffHtml = ""
+        resetRuleSummary()
         do {
             let pageInfo = try await sessionViewModel.getPage(title: pageTitle)
-            guard !Task.isCancelled else { return }
+            guard request == current else { return }
             page = pageInfo
             originalText = pageInfo.wikitext
             modifiedText = pageInfo.wikitext
         } catch {
-            guard !Task.isCancelled else { return }
-            errorMessage = "The page could not be loaded: \(error)"
+            guard request == current else { return }
+            errorMessage = "The page could not be loaded: \(errorText(error))"
         }
         isLoading = false
     }
 
+    private func resetRuleSummary() {
+        if editSummary == ruleSummary { editSummary = Self.defaultSummary }
+        ruleSummary = nil
+    }
+
     private func applyRules() {
         guard !originalText.isEmpty, !isLoading else { return }
-        let (text, revision) = (originalText, page?.revision)
-        isLoading = true
+        let text = modifiedText
+        let current = beginRequest()
         Task {
             do {
                 let result = try await sessionViewModel.applyRules(content: text)
-                guard page?.revision == revision else {
-                    isLoading = false
-                    return
+                guard request == current else { return }
+                if result.warnings.contains("ProtectedText") {
+                    errorMessage = "The rules were not applied. A rule would change text that is protected, such as a template or a comment."
+                } else if result.rulesApplied.isEmpty {
+                    errorMessage = "No rule matched this page."
+                } else {
+                    modifiedText = result.newWikitext
+                    // Keep a summary that the user wrote.
+                    if editSummary == Self.defaultSummary || editSummary == ruleSummary {
+                        editSummary = result.summary
+                        ruleSummary = result.summary
+                    }
+                    diffHtml = result.diffHtml
                 }
-                modifiedText = result.newWikitext
-                editSummary = result.summary
-                diffHtml = result.diffHtml
             } catch {
-                errorMessage = "The rules were not applied: \(error)"
+                guard request == current else { return }
+                errorMessage = "The rules were not applied: \(errorText(error))"
             }
             isLoading = false
         }
@@ -185,25 +214,19 @@ struct EditorView: View {
     private func savePage() {
         guard let page, !isLoading else { return }
         let (listedTitle, text, summary) = (pageTitle, modifiedText, editSummary)
-        isLoading = true
+        let current = beginRequest()
         Task {
             do {
-                try await sessionViewModel.savePage(
-                    page,
-                    content: text,
-                    summary: summary
-                )
-                sessionViewModel.markPageAsProcessed(listedTitle)
+                try await sessionViewModel.savePage(page, listedAs: listedTitle, content: text, summary: summary)
                 // The next save must start from the text that is on the wiki now.
-                if self.page?.revision == page.revision {
-                    // Loading it also turns off isLoading.
-                    reloadCount += 1
-                    return
-                }
+                // Loading it also turns off isLoading.
+                if request == current { reloadCount += 1 }
             } catch {
-                errorMessage = "The page was not saved: \(error)"
+                // Show this even if another page is open now.
+                errorMessage =
+                    "The wiki did not confirm the save of \"\(listedTitle)\": \(errorText(error))\n\nCheck the page history before you save again."
+                if request == current { isLoading = false }
             }
-            isLoading = false
         }
     }
 
@@ -213,8 +236,7 @@ struct EditorView: View {
     }
 
     private func openInBrowser() {
-        // Construct wiki URL and open
-        if let url = URL(string: "\(sessionViewModel.wikiUrl)/wiki/\(pageTitle.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pageTitle)") {
+        if let url = sessionViewModel.pageURL(title: pageTitle) {
             NSWorkspace.shared.open(url)
         }
     }
