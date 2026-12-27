@@ -40,27 +40,30 @@ const LARGE_CHANGE_BYTES: usize = 500;
 /// Returns a warning if the edit adds and removes too much text in total. The size of
 /// the page is no measure for this, as a rewrite can keep it the same.
 pub fn large_change(diff_ops: &[DiffOp]) -> Option<Warning> {
-    let (mut old, mut new) = (String::new(), String::new());
-    for op in diff_ops {
-        match op {
-            DiffOp::Equal { .. } => {}
-            DiffOp::Insert { text, .. } => new.push_str(text),
-            DiffOp::Delete { text, .. } => old.push_str(text),
-            DiffOp::Replace {
-                old_text, new_text, ..
-            } => {
-                old.push_str(old_text);
-                new.push_str(new_text);
+    let (mut added, mut removed) = (0, 0);
+    // Each block is counted by itself, or text that moved would cancel out.
+    for block in diff_ops.split(|op| matches!(op, DiffOp::Equal { .. })) {
+        let (mut old, mut new) = (String::new(), String::new());
+        for op in block {
+            match op {
+                DiffOp::Equal { .. } => {}
+                DiffOp::Insert { text, .. } => new.push_str(text),
+                DiffOp::Delete { text, .. } => old.push_str(text),
+                DiffOp::Replace {
+                    old_text, new_text, ..
+                } => {
+                    old.push_str(old_text);
+                    new.push_str(new_text);
+                }
             }
         }
-    }
-    // Lines are whole paragraphs in wikitext, so count the words that changed in them.
-    let (mut added, mut removed) = (0, 0);
-    for change in similar::TextDiff::from_words(&old, &new).iter_all_changes() {
-        match change.tag() {
-            similar::ChangeTag::Equal => {}
-            similar::ChangeTag::Insert => added += change.value().len(),
-            similar::ChangeTag::Delete => removed += change.value().len(),
+        // Lines are whole paragraphs in wikitext, so count the words that changed.
+        for change in similar::TextDiff::from_words(&old, &new).iter_all_changes() {
+            match change.tag() {
+                similar::ChangeTag::Equal => {}
+                similar::ChangeTag::Insert => added += change.value().len(),
+                similar::ChangeTag::Delete => removed += change.value().len(),
+            }
         }
     }
     (added + removed > LARGE_CHANGE_BYTES).then_some(Warning::LargeChange {
@@ -400,6 +403,22 @@ mod tests {
         assert!(large_change(&diff(&paragraph, &format!("{paragraph}more"))).is_none());
         // A rewrite of the same length is not.
         assert!(large_change(&diff(&paragraph, &"text ".repeat(400))).is_some());
+        // Nor is moving a long paragraph, or fixing many of them a little.
+        let (first, second) = (format!("{paragraph}\n"), "a\n\nb\n");
+        assert!(
+            large_change(&diff(
+                &format!("{first}{second}"),
+                &format!("{second}{first}")
+            ))
+            .is_some()
+        );
+        assert!(
+            large_change(&diff(
+                &"teh cat\n\n".repeat(100),
+                &"the cat\n\n".repeat(100)
+            ))
+            .is_some()
+        );
     }
 
     #[test]

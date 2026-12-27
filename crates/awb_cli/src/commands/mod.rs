@@ -327,13 +327,13 @@ pub(crate) mod test_support {
         }
 
         async fn edit_page(&self, _edit: &EditRequest) -> Result<EditResponse, MwApiError> {
+            self.edits.fetch_add(1, Ordering::Relaxed);
             if self.fail_edit {
                 return Err(MwApiError::ApiError {
                     code: "protectedpage".to_string(),
                     info: "cannot edit".to_string(),
                 });
             }
-            self.edits.fetch_add(1, Ordering::Relaxed);
             Ok(EditResponse {
                 result: "Success".to_string(),
                 new_revid: Some(4242),

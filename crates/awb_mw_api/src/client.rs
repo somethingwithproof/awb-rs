@@ -92,6 +92,11 @@ async fn read_api_response(resp: reqwest::Response) -> Result<serde_json::Value,
             retry_after: retry_after.unwrap_or(5),
         });
     }
+    if body["error"]["code"] == "ratelimited" {
+        return Err(MwApiError::RateLimited {
+            retry_after: retry_after.unwrap_or(30),
+        });
+    }
     Ok(body)
 }
 

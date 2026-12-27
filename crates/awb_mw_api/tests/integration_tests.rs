@@ -837,3 +837,23 @@ async fn test_has_new_messages() {
         assert_eq!(result.ok(), expected);
     }
 }
+
+#[tokio::test]
+async fn test_rate_limit_in_the_body_is_a_server_delay() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("retry-after", "3600")
+                .set_body_json(serde_json::json!({"error": {"code": "ratelimited"}})),
+        )
+        .mount(&server)
+        .await;
+
+    let error = create_test_client(&server.uri())
+        .has_new_messages()
+        .await
+        .unwrap_err();
+
+    assert!(error.is_server_delay(), "{error}");
+}

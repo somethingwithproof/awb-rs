@@ -34,6 +34,12 @@ pub enum BotError {
     #[error("Stopping: {0}")]
     AccountFailure(String),
 
+    #[error("The wiki refused the edit: {0}")]
+    EditRefused(String),
+
+    #[error("The edit may have been saved: {0}")]
+    EditUnconfirmed(String),
+
     #[error("Engine error: {0}")]
     EngineError(String),
 
@@ -55,6 +61,9 @@ pub enum BotError {
 
 const MESSAGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Refusals in a row after which the run stops, as the reason is then hardly the page.
+const MAX_REFUSALS: u32 = 3;
+
 /// Bot runner for fully autonomous editing
 pub struct BotRunner<C: MediaWikiClient> {
     config: BotConfig,
@@ -64,6 +73,8 @@ pub struct BotRunner<C: MediaWikiClient> {
     checkpoint: Checkpoint,
     report: BotReport,
     start_instant: Instant,
+    refusals_in_a_row: u32,
+    unconfirmed_edits: usize,
     secrets: Vec<String>,
 }
 
@@ -79,6 +90,8 @@ impl<C: MediaWikiClient> BotRunner<C> {
             checkpoint: Checkpoint::new(),
             report: BotReport::new(start_time),
             start_instant: Instant::now(),
+            refusals_in_a_row: 0,
+            unconfirmed_edits: 0,
             secrets: Vec::new(),
         }
     }
@@ -122,6 +135,8 @@ impl<C: MediaWikiClient> BotRunner<C> {
             checkpoint,
             report: BotReport::new(start_time),
             start_instant: Instant::now(),
+            refusals_in_a_row: 0,
+            unconfirmed_edits: 0,
             secrets: Vec::new(),
         }
     }
@@ -202,6 +217,9 @@ impl<C: MediaWikiClient> BotRunner<C> {
             );
             match self.process_page_instrumented(page_title, page_span).await {
                 Ok(result) => {
+                    if result.action == PageAction::Edited {
+                        self.refusals_in_a_row = 0;
+                    }
                     self.report.record_page(result.clone());
                     let (edited, skipped, errored) = match result.action {
                         PageAction::Edited => (true, false, false),
@@ -230,8 +248,14 @@ impl<C: MediaWikiClient> BotRunner<C> {
                         timestamp: Utc::now(),
                     };
                     self.report.record_page(result);
-                    self.checkpoint
-                        .record_page(page_title.clone(), false, false, true);
+                    match e {
+                        // A resumed run tries these pages again.
+                        BotError::EditRefused(_) => self.refusals_in_a_row += 1,
+                        BotError::EditUnconfirmed(_) => self.unconfirmed_edits += 1,
+                        _ => self
+                            .checkpoint
+                            .record_page(page_title.clone(), false, false, true),
+                    }
                 }
             }
 
@@ -300,6 +324,10 @@ impl<C: MediaWikiClient> BotRunner<C> {
         {
             return Some(format!("Bot policy denied: {reason}"));
         }
+        // The text could not be read: a rule would replace the page.
+        if page.wikitext.is_empty() {
+            return Some("The page has no text".to_string());
+        }
         if self.config.skip_no_change && plan.new_wikitext == page.wikitext {
             return Some("No changes needed".to_string());
         }
@@ -363,6 +391,7 @@ impl<C: MediaWikiClient> BotRunner<C> {
         };
 
         // One more attempt after an edit conflict, from the new version of the page.
+        let mut conflict_warnings = vec![];
         for attempt in 1..=2 {
             let page = self
                 .client
@@ -457,13 +486,21 @@ impl<C: MediaWikiClient> BotRunner<C> {
                 Err(e @ MwApiError::EditConflict { .. }) => {
                     edit_span.record("action", "conflict");
                     tracing::warn!("Attempt {} for {}: {}", attempt, page_title, e);
+                    conflict_warnings = warnings;
                 }
-                Err(e) => return Err(self.api_error(e)),
+                Err(e) => {
+                    let unknown = e.is_edit_outcome_unknown();
+                    return Err(match self.api_error(e) {
+                        BotError::ApiError(m) if unknown => BotError::EditUnconfirmed(m),
+                        BotError::ApiError(m) => BotError::EditRefused(m),
+                        stop => stop,
+                    });
+                }
             }
         }
 
         let reason = "Edit conflict persisted after retry".to_string();
-        Ok(Self::skipped(page_title, reason, vec![]))
+        Ok(Self::skipped(page_title, reason, conflict_warnings))
     }
 
     /// Persist checkpoint to disk using spawn_blocking to avoid blocking the async runtime.
@@ -490,9 +527,15 @@ impl<C: MediaWikiClient> BotRunner<C> {
 
         // Check max edits
         if let Some(max) = self.config.max_edits
-            && self.report.pages_edited >= max as usize
+            && self.report.pages_edited + self.unconfirmed_edits >= max as usize
         {
             return Ok(Some(format!("Maximum edits reached: {}", max)));
+        }
+
+        if self.refusals_in_a_row >= MAX_REFUSALS {
+            return Ok(Some(format!(
+                "The wiki refused {MAX_REFUSALS} edits in a row"
+            )));
         }
 
         // Check max runtime
@@ -643,6 +686,9 @@ mod tests {
                 .push(format!("edit {}", edit.title.display));
             assert_eq!(edit.base_revision, RevisionId(100));
             assert_eq!(edit.start_timestamp.len(), "2026-01-01T00:00:00Z".len());
+            if self.edit_error == Some("timeout") {
+                return Err(MwApiError::Timeout(Duration::from_secs(30)));
+            }
             if let Some(code) = self.edit_error {
                 return Err(MwApiError::ApiError {
                     code: code.to_string(),
@@ -822,6 +868,51 @@ mod tests {
 
             assert_eq!(report.unwrap().pages_edited, edited);
         }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_does_not_fill_pages_without_text() {
+        let mut client = MockClient::new();
+        client.add_page("A", "");
+        let config = BotConfig::default().with_skip_no_change(false);
+
+        let (report, requested) = run_replacing_old(client, config, "new", &["A"]).await;
+
+        assert_eq!(report.unwrap().pages_skipped, 1);
+        assert_eq!(requested, ["messages", "get A"]);
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_limits_failed_edits() {
+        for (error, max_edits, tried) in [("protectedpage", 25, 3), ("timeout", 2, 2)] {
+            let mut client = MockClient::new();
+            client.edit_error = Some(error);
+            let pages = ["A", "B", "C", "D", "E"];
+            for page in pages {
+                client.add_page(page, "old");
+            }
+            let config = BotConfig::default().with_max_edits(max_edits);
+
+            let (report, requested) = run_replacing_old(client, config, "new", &pages).await;
+
+            let edits = requested.iter().filter(|r| r.starts_with("edit")).count();
+            assert_eq!(edits, tried, "{error}");
+            assert!(!report.unwrap().completed);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_keeps_warnings_after_two_conflicts() {
+        let mut client = MockClient::new();
+        client.conflict_text = Some("old text");
+        client.add_page("A", "old");
+        let config = BotConfig::default().with_skip_large_changes(false);
+
+        let (report, _) = run_replacing_old(client, config, &"x".repeat(600), &["A"]).await;
+
+        let page = &report.unwrap().page_results[0];
+        assert_eq!(page.action, PageAction::Skipped);
+        assert_eq!(page.warnings.len(), 1);
     }
 
     #[tokio::test]

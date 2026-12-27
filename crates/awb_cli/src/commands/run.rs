@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use awb_domain::i18n::{Catalog, Locale, fmt1, fmt2};
-use awb_domain::types::{Namespace, Title};
+use awb_domain::types::{Namespace, PageContent, Title};
 use awb_domain::warnings::Warning;
 use awb_engine::bot_policy::{BotPolicyResult, check_bot_allowed};
 use awb_engine::diff_engine::{compute_diff, to_unified};
@@ -17,6 +17,9 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use url::Url;
+
+/// Refusals in a row after which batch mode stops, as the reason is then hardly the page.
+const MAX_REFUSALS: u32 = 3;
 
 fn mode_label(batch: bool, dry_run: bool, cat: &Catalog) -> console::StyledObject<&'static str> {
     if dry_run {
@@ -99,10 +102,21 @@ async fn run_workflow<C: MediaWikiClient>(
     let mut skipped_count = 0;
     let unattended = args.batch && !args.dry_run;
     let mut messages_checked: Option<Instant> = None;
+    let mut unconfirmed_count = 0;
+    let mut refusals_in_a_row = 0;
 
     for title in titles {
-        if unattended && saved_count >= args.max_edits {
-            pb.println(format!("Stopping: maximum edits reached ({saved_count})"));
+        if unattended && saved_count + unconfirmed_count >= args.max_edits {
+            pb.println(format!(
+                "Stopping: maximum edits reached ({})",
+                args.max_edits
+            ));
+            break;
+        }
+        if unattended && refusals_in_a_row >= MAX_REFUSALS {
+            pb.println(format!(
+                "Stopping: the wiki refused {MAX_REFUSALS} edits in a row"
+            ));
             break;
         }
         // People report problems on the talk page of the account.
@@ -145,6 +159,7 @@ async fn run_workflow<C: MediaWikiClient>(
         let excluded = match check_bot_allowed(&page.wikitext, account) {
             _ if page.title.namespace != Namespace::MAIN => Some("not an article".to_string()),
             BotPolicyResult::Denied { reason } => Some(reason),
+            _ if page.wikitext.is_empty() => Some("the page has no text".to_string()),
             BotPolicyResult::Allowed => None,
         };
         if let Some(reason) = excluded {
@@ -237,6 +252,15 @@ async fn run_workflow<C: MediaWikiClient>(
             }
         };
 
+        // The wiki reports no conflict with edits of the same account, and the answer
+        // may have taken a while.
+        if should_save && !args.batch && !is_current(client, title, &page).await? {
+            print_skipped(&pb, title, "the page has changed in the meantime", cat);
+            skipped_count += 1;
+            pb.inc(1);
+            continue;
+        }
+
         if should_save {
             let edit_request = EditRequest {
                 title: title.clone(),
@@ -264,9 +288,15 @@ async fn run_workflow<C: MediaWikiClient>(
                         )
                     ));
                     saved_count += 1;
+                    refusals_in_a_row = 0;
                 }
                 Err(e) if e.is_server_delay() || e.is_account_failure() => return Err(e.into()),
                 Err(e) => {
+                    if e.is_edit_outcome_unknown() {
+                        unconfirmed_count += 1;
+                    } else {
+                        refusals_in_a_row += 1;
+                    }
                     pb.println(format!(
                         "  {} {}",
                         style("✗").red(),
@@ -306,6 +336,14 @@ async fn run_workflow<C: MediaWikiClient>(
     println!();
 
     Ok(())
+}
+
+async fn is_current<C: MediaWikiClient>(
+    client: &C,
+    title: &Title,
+    page: &PageContent,
+) -> Result<bool> {
+    Ok(client.get_page(title).await?.revision == page.revision)
 }
 
 fn print_skipped(pb: &ProgressBar, title: &Title, reason: &str, cat: &Catalog) {
@@ -367,6 +405,35 @@ mod tests {
             let saved = batch_edits(client, test_args(true, false), &["Page"]).await;
             assert_eq!(saved, edits, "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_is_current() {
+        let mut client = MockMwClient::new();
+        client.add_page("Page", "text");
+        let title = Title::new(Namespace::MAIN, "Page");
+        let mut page = client.get_page(&title).await.unwrap();
+        assert!(is_current(&client, &title, &page).await.unwrap());
+        page.revision.0 -= 1;
+        assert!(!is_current(&client, &title, &page).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_batch_stops_after_repeated_refusals() {
+        let mut client = MockMwClient::new();
+        client.fail_edit = true;
+        let pages = ["A", "B", "C", "D", "E"];
+        for page in pages {
+            client.add_page(page, "a  b");
+        }
+        let titles = pages.map(|page| Title::new(Namespace::MAIN, page));
+
+        let args = test_args(true, false);
+        run_workflow(&client, &args, "Bot", &titles, Locale::En.catalog())
+            .await
+            .expect("stops without an error");
+
+        assert_eq!(client.edits.into_inner(), 3);
     }
 
     #[tokio::test]

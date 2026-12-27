@@ -66,6 +66,19 @@ impl MwApiError {
             if code == "assertuserfailed" || code == "readonly" || code.contains("blocked"))
     }
 
+    /// The wiki may have saved the edit although this error came back.
+    pub fn is_edit_outcome_unknown(&self) -> bool {
+        match self {
+            Self::Http { .. }
+            | Self::ServiceUnavailable
+            | Self::Deserialize(_)
+            | Self::Network(_)
+            | Self::Timeout(_) => true,
+            Self::ApiError { code, .. } => code.starts_with("internal_api_error"),
+            _ => false,
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
