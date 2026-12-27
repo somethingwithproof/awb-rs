@@ -380,7 +380,7 @@ pub async fn oauth2_exchange_code(
     }
 
     let client = build_oauth2_client(config)?;
-    let http_client = reqwest::Client::new();
+    let http_client = token_http_client()?;
 
     let token_result = client
         .exchange_code(AuthorizationCode::new(code.to_string()))
@@ -407,7 +407,7 @@ pub async fn oauth2_refresh_token(
     refresh_token: &str,
 ) -> Result<TokenResponse, MwApiError> {
     let client = build_oauth2_client(config)?;
-    let http_client = reqwest::Client::new();
+    let http_client = token_http_client()?;
 
     let token_result = client
         .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
@@ -455,6 +455,15 @@ fn build_oauth2_client(
                 reason: format!("Invalid redirect URI: {}", e),
             }
         })?))
+}
+
+/// Wikimedia rejects requests without a User-Agent, which reqwest does not set
+/// by default.
+fn token_http_client() -> Result<reqwest::Client, MwApiError> {
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("AWB-RS/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?)
 }
 
 /// OAuth session manager (handles token lifecycle)

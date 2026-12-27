@@ -121,6 +121,14 @@ pub async fn setup(
     Ok(())
 }
 
+/// MediaWiki serves OAuth 2.0 from the REST API, which sits next to `api.php`.
+fn oauth2_endpoints(api_url: &Url) -> Result<(String, String), url::ParseError> {
+    Ok((
+        api_url.join("rest.php/oauth2/authorize")?.into(),
+        api_url.join("rest.php/oauth2/access_token")?.into(),
+    ))
+}
+
 pub async fn authorize(
     wiki: Url,
     client_id: String,
@@ -142,15 +150,8 @@ pub async fn authorize(
         .context(cat.err_read_client_secret)?;
 
     // Build OAuth2 config
-    // Note: These endpoints are MediaWiki-specific and may need to be customized
-    let auth_endpoint = format!(
-        "{}?title=Special:OAuth/authorize",
-        wiki.origin().ascii_serialization()
-    );
-    let token_endpoint = format!(
-        "{}?title=Special:OAuth/token",
-        wiki.origin().ascii_serialization()
-    );
+    let (auth_endpoint, token_endpoint) =
+        oauth2_endpoints(&wiki).context(cat.err_generate_auth_url)?;
     let redirect_uri = "http://localhost:8080/callback".to_string();
 
     let config = OAuth2Config {
@@ -245,6 +246,24 @@ mod tests {
     use crate::commands::test_support::TestTempDir;
     use awb_domain::profile::{AuthMethod, ThrottlePolicy};
     use std::collections::HashSet;
+
+    #[test]
+    fn test_oauth2_endpoints_are_under_rest_php() {
+        for (api, base) in [
+            (
+                "https://en.wikipedia.org/w/api.php",
+                "https://en.wikipedia.org/w/rest.php/oauth2",
+            ),
+            (
+                "http://localhost:8080/api.php?format=json",
+                "http://localhost:8080/rest.php/oauth2",
+            ),
+        ] {
+            let (auth, token) = oauth2_endpoints(&Url::parse(api).unwrap()).unwrap();
+            assert_eq!(auth, format!("{base}/authorize"));
+            assert_eq!(token, format!("{base}/access_token"));
+        }
+    }
 
     #[test]
     fn test_validate_profile_name() {

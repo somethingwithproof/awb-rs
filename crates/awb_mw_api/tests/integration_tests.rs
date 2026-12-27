@@ -5,8 +5,9 @@ use awb_domain::profile::ThrottlePolicy;
 use awb_domain::types::*;
 use awb_mw_api::client::{EditRequest, MediaWikiClient, ReqwestMwClient};
 use awb_mw_api::error::MwApiError;
+use awb_mw_api::oauth::{OAuth2Config, oauth2_exchange_code, oauth2_refresh_token};
 use std::time::Duration;
-use wiremock::matchers::{body_string_contains, method, query_param};
+use wiremock::matchers::{body_string_contains, header_exists, method, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Helper to create a test client pointing at a mock server
@@ -601,4 +602,31 @@ async fn test_maxlag_reports_retry_after_header_when_retries_run_out() {
         matches!(err, MwApiError::MaxLag { retry_after: 7 }),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn test_oauth2_token_requests_send_a_user_agent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header_exists("user-agent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "mock", "token_type": "Bearer"
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let config = OAuth2Config {
+        client_id: "client".to_string(),
+        client_secret: String::new().into(),
+        redirect_uri: "http://localhost:8080/callback".to_string(),
+        token_endpoint: format!("{}/token", server.uri()),
+        auth_endpoint: format!("{}/authorize", server.uri()),
+    };
+    oauth2_exchange_code(&config, "code", "state", "state", &"v".repeat(43))
+        .await
+        .expect("code exchange");
+    oauth2_refresh_token(&config, "refresh")
+        .await
+        .expect("token refresh");
 }

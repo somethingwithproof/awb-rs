@@ -134,8 +134,9 @@ real work. The following do not work yet:
 - `export-log` writes an export with no events.
 - `list --source watchlist` queries the watchlist without signing in, so it
   fails.
-- `o-auth authorize` builds authorization and token URLs that are not
-  MediaWiki's OAuth 2.0 endpoints.
+- `o-auth authorize` obtains and stores an OAuth 2.0 token, but no other
+  command uses it yet. The same is true of OAuth 1.0a credentials from
+  `o-auth setup`.
 
 ### Authentication
 
@@ -147,7 +148,14 @@ awb-rs login --wiki https://en.wikipedia.org/w/api.php --username MyBot
 # OAuth 1.0a
 awb-rs o-auth setup --wiki https://en.wikipedia.org/w/api.php \
   --consumer-key YOUR_KEY --access-token YOUR_TOKEN
+
+# OAuth 2.0; register http://localhost:8080/callback as the redirect URI
+awb-rs o-auth authorize --wiki https://en.wikipedia.org/w/api.php \
+  --client-id YOUR_CLIENT_ID
 ```
+
+`authorize` prints a URL to open. Nothing listens on the redirect URI, so copy
+`code` and `state` from the address bar of the page you are sent to.
 
 `run` and `bot` use bot passwords only. `--profile` names a TOML file, and
 `--auth-profile` (default `default`) picks the entry in it. Use the same name
@@ -204,7 +212,7 @@ The `awb-rs` command does not use it yet.
 
 - **Credential storage**: `login` and `o-auth setup` use the OS keyring
 - **API rate limiting**: Page reads and edits that hit a rate limit or a maxlag error wait at least the Retry-After time and are retried up to `max_retries` times. `list` does not retry
-- **OAuth support**: OAuth 1.0a setup command; OAuth 2.0 authorization is incomplete
+- **OAuth support**: Setup (1.0a) and authorization (2.0) commands; editing commands do not use OAuth yet
 
 ## License
 
