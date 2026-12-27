@@ -40,7 +40,7 @@ struct MainView: View {
             }
         }
         .sheet(isPresented: $showRuleEditor) {
-            RuleEditorView()
+            RuleEditorView(rules: $sessionViewModel.rules)
         }
     }
 }
@@ -78,6 +78,10 @@ struct PageListSidebar: View {
                         .font(.caption)
                         .foregroundColor(.red)
                         .textSelection(.enabled)
+                } else if sessionViewModel.listIsEmpty {
+                    Text("No pages found")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
             .padding()

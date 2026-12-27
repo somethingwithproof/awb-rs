@@ -5,7 +5,7 @@ import SwiftUI
 
 struct RuleEditorView: View {
     @Environment(\.dismiss) var dismiss
-    @State private var rules: [RuleItem] = []
+    @Binding var rules: [RuleItem]
     @State private var selectedRule: RuleItem.ID?
 
     var body: some View {
@@ -131,7 +131,7 @@ struct RuleDetailEditor: View {
             Toggle("Enabled", isOn: $rule.enabled)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Comment")
+                Text("Comment (shown in the edit summary)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 TextField("Rule description", text: $rule.comment)

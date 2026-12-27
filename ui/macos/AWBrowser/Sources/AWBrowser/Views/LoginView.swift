@@ -97,7 +97,7 @@ struct LoginView: View {
                     password: password
                 )
             } catch {
-                errorMessage = (error as? FfiError)?.text ?? error.localizedDescription
+                errorMessage = errorText(error)
             }
             isLoading = false
         }

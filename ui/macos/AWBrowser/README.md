@@ -30,11 +30,11 @@ swift build
 - ✅ MediaWiki login with a bot password
 - ✅ Page list loading (category members, search results, pages that link to a page), up to 500 pages
 - ✅ Page editor with original/modified split view
-- ✅ Rule application via FFI
+- ✅ Find-and-replace rules, applied to the text in the editor
 - ✅ Edit summary customization
 - ✅ Save functionality
 - 🚧 Diff HTML rendering
-- 🚧 Rule editor persistence
+- 🚧 Keeping rules after the app closes
 - 🚧 Batch processing
 
 ## Architecture

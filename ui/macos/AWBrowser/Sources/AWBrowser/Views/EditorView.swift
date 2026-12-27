@@ -90,7 +90,6 @@ struct EditorView: View {
                     Button("Skip") {
                         skipPage()
                     }
-                    .keyboardShortcut("s", modifiers: .command)
 
                     Button("Revert") {
                         modifiedText = originalText
@@ -113,7 +112,7 @@ struct EditorView: View {
                     Button("Apply Rules") {
                         applyRules()
                     }
-                    .disabled(originalText.isEmpty)
+                    .disabled(originalText.isEmpty || isLoading || RuleSet(sessionViewModel.rules).rules.isEmpty)
 
                     Button("Save") {
                         savePage()
@@ -156,27 +155,31 @@ struct EditorView: View {
             modifiedText = pageInfo.wikitext
         } catch {
             guard !Task.isCancelled else { return }
-            errorMessage = "The page could not be loaded: \(error)"
+            errorMessage = "The page could not be loaded: \(errorText(error))"
         }
         isLoading = false
     }
 
     private func applyRules() {
         guard !originalText.isEmpty, !isLoading else { return }
-        let (text, revision) = (originalText, page?.revision)
+        let (text, revision) = (modifiedText, page?.revision)
         isLoading = true
         Task {
             do {
                 let result = try await sessionViewModel.applyRules(content: text)
-                guard page?.revision == revision else {
+                guard page?.revision == revision, modifiedText == text else {
                     isLoading = false
                     return
                 }
-                modifiedText = result.newWikitext
-                editSummary = result.summary
-                diffHtml = result.diffHtml
+                if result.rulesApplied.isEmpty {
+                    errorMessage = "No rule matched this page."
+                } else {
+                    modifiedText = result.newWikitext
+                    editSummary = result.summary
+                    diffHtml = result.diffHtml
+                }
             } catch {
-                errorMessage = "The rules were not applied: \(error)"
+                errorMessage = "The rules were not applied: \(errorText(error))"
             }
             isLoading = false
         }
@@ -201,7 +204,7 @@ struct EditorView: View {
                     return
                 }
             } catch {
-                errorMessage = "The page was not saved: \(error)"
+                errorMessage = "The wiki did not confirm the save: \(errorText(error))\n\nCheck the page history before you save again."
             }
             isLoading = false
         }
@@ -213,8 +216,7 @@ struct EditorView: View {
     }
 
     private func openInBrowser() {
-        // Construct wiki URL and open
-        if let url = URL(string: "\(sessionViewModel.wikiUrl)/wiki/\(pageTitle.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pageTitle)") {
+        if let url = sessionViewModel.pageURL(title: pageTitle) {
             NSWorkspace.shared.open(url)
         }
     }
