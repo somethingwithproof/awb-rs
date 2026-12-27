@@ -292,7 +292,8 @@ awb-rs list --wiki https://test.wikipedia.org/w/api.php \
 ```
 
 `--source` is one of `category`, `what-links-here`, `search`, `file` or
-`user-contribs`; `watchlist` is also accepted but fails (see above). `--limit` defaults to 100.
+`user-contribs`; `watchlist` is also accepted but fails (see above). `--limit` defaults to 100;
+0 reads the whole list.
 
 Run `awb-rs <command> --help` for every option.
 

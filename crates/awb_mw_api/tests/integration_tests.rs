@@ -7,7 +7,9 @@ use awb_mw_api::client::{EditRequest, EditResponse, MediaWikiClient, ReqwestMwCl
 use awb_mw_api::error::MwApiError;
 use awb_mw_api::oauth::{OAuth2Config, oauth2_exchange_code, oauth2_refresh_token};
 use std::time::Duration;
-use wiremock::matchers::{body_string_contains, header_exists, method, query_param};
+use wiremock::matchers::{
+    body_string_contains, header_exists, method, query_param, query_param_is_missing,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Helper to create a test client pointing at a mock server
@@ -550,6 +552,7 @@ async fn test_list_category_members() {
         ],
         "categorymembers",
         "cmcontinue",
+        0,
     )
     .await;
 
@@ -559,6 +562,52 @@ async fn test_list_category_members() {
     assert_eq!(pages[0].display, "Page 1");
     assert_eq!(pages[1].display, "Page 2");
     assert_eq!(pages[2].display, "Page 3");
+}
+
+/// A search with three batches of two titles.
+async fn mount_search(server: &MockServer) {
+    for offset in [0, 2, 4] {
+        let mut body = serde_json::json!({"query": {"search": [
+            {"ns": 0, "title": format!("Page {}", offset + 1)},
+            {"ns": 0, "title": format!("Page {}", offset + 2)},
+        ]}});
+        if offset < 4 {
+            // MediaWiki sends this one as a number.
+            body["continue"] = serde_json::json!({"sroffset": offset + 2, "continue": "-||"});
+        }
+        let mock = Mock::given(method("GET")).and(query_param("list", "search"));
+        let mock = if offset == 0 {
+            mock.and(query_param_is_missing("sroffset"))
+        } else {
+            mock.and(query_param("sroffset", offset.to_string()))
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn test_search_list_continues_and_stops_at_the_limit() {
+    for (limit, titles, requests) in [(0, 6, 3), (1, 1, 1), (2, 2, 1), (3, 3, 2), (9, 6, 3)] {
+        let server = MockServer::start().await;
+        mount_search(&server).await;
+
+        let pages = awb_mw_api::list_endpoints::fetch_all_pages(
+            &reqwest::Client::new(),
+            &url::Url::parse(&server.uri()).unwrap(),
+            &[("action", "query"), ("list", "search")],
+            "search",
+            "sroffset",
+            limit,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pages.len(), titles, "limit {limit}");
+        let sent = server.received_requests().await.unwrap().len();
+        assert_eq!(sent, requests, "requests for limit {limit}");
+    }
 }
 
 #[tokio::test]

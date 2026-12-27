@@ -48,7 +48,8 @@ pub async fn run(
     );
     println!();
 
-    for (i, title) in titles.iter().enumerate().take(limit.max(1)) {
+    let shown = if limit == 0 { titles.len() } else { limit };
+    for (i, title) in titles.iter().enumerate().take(shown) {
         println!("  {}. {}", style(i + 1).dim(), title.display);
     }
 
@@ -97,19 +98,16 @@ async fn fetch_category_members(
         ("cmlimit", "500"),
     ];
 
-    let mut titles = fetch_all_pages(
+    let titles = fetch_all_pages(
         &client,
         api_url,
         &base_params,
         "categorymembers",
         "cmcontinue",
+        limit,
     )
     .await
     .context(cat.err_fetch_category)?;
-
-    if limit > 0 && titles.len() > limit {
-        titles.truncate(limit);
-    }
 
     Ok(titles)
 }
@@ -128,13 +126,16 @@ async fn fetch_what_links_here(
         ("bllimit", "500"),
     ];
 
-    let mut titles = fetch_all_pages(&client, api_url, &base_params, "backlinks", "blcontinue")
-        .await
-        .context(cat.err_fetch_backlinks)?;
-
-    if limit > 0 && titles.len() > limit {
-        titles.truncate(limit);
-    }
+    let titles = fetch_all_pages(
+        &client,
+        api_url,
+        &base_params,
+        "backlinks",
+        "blcontinue",
+        limit,
+    )
+    .await
+    .context(cat.err_fetch_backlinks)?;
 
     Ok(titles)
 }
@@ -153,13 +154,9 @@ async fn fetch_search_results(
         ("srlimit", "500"),
     ];
 
-    let mut titles = fetch_all_pages(&client, api_url, &base_params, "search", "sroffset")
+    let titles = fetch_all_pages(&client, api_url, &base_params, "search", "sroffset", limit)
         .await
         .context(cat.err_fetch_search)?;
-
-    if limit > 0 && titles.len() > limit {
-        titles.truncate(limit);
-    }
 
     Ok(titles)
 }
